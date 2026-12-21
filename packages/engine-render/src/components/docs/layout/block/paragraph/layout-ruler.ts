@@ -82,7 +82,7 @@ import {
     collisionDetection,
     createAndUpdateBlockAnchor,
     createSkeletonLine,
-    getBoundingBox,
+    getFloatObjectWrapBounds,
     setLineMarginBottom,
     TRADITIONAL_TABLE_WRAP_MIN_WIDTH,
     updateDivideInfo,
@@ -120,6 +120,7 @@ import {
 
 const LINE_LAYOUT_OVERFLOW_TOLERANCE = 2;
 const FLOAT_OBJECT_RELAYOUT_LIMIT = 5;
+const FLOAT_OBJECT_REPOSITION_TOLERANCE = 5;
 const MIN_LINE_WIDTH_TOLERANCE = 1;
 const MAX_LINE_WIDTH_TOLERANCE = 3;
 const RELATIVE_LINE_WIDTH_TOLERANCE = 0.01;
@@ -2108,22 +2109,27 @@ function _getOrCreateLineColumn(
 
 function _clearOverflowedParagraphDrawings(
     ctx: ILayoutContext,
-    lastPage: IDocumentSkeletonPage,
+    abandonedPage: IDocumentSkeletonPage,
+    destinationPage: IDocumentSkeletonPage,
     paragraphNonInlineSkeDrawings: IParagraphConfig['paragraphNonInlineSkeDrawings'],
     isParagraphFirstShapedText: boolean
 ): void {
-    const { segmentId } = lastPage;
-    if (isParagraphFirstShapedText && paragraphNonInlineSkeDrawings && paragraphNonInlineSkeDrawings.size > 0) {
-        for (const drawing of paragraphNonInlineSkeDrawings.values()) {
-            if (lastPage.skeDrawings.has(drawing.drawingId)) {
-                lastPage.skeDrawings.delete(drawing.drawingId);
-            }
+    if (
+        abandonedPage === destinationPage
+        || !isParagraphFirstShapedText
+        || !paragraphNonInlineSkeDrawings
+        || paragraphNonInlineSkeDrawings.size === 0
+    ) {
+        return;
+    }
+    for (const drawing of paragraphNonInlineSkeDrawings.values()) {
+        if (abandonedPage.skeDrawings.has(drawing.drawingId)) {
+            abandonedPage.skeDrawings.delete(drawing.drawingId);
+        }
 
-            if (ctx.floatObjectsCache.has(drawing.drawingId)) {
-                ctx.floatObjectsCache.delete(drawing.drawingId);
-                ctx.isDirty = false;
-                ctx.layoutStartPointer[segmentId] = null;
-            }
+        const cached = ctx.floatObjectsCache.get(drawing.drawingId);
+        if (cached?.page === abandonedPage) {
+            ctx.floatObjectsCache.delete(drawing.drawingId);
         }
     }
 }
@@ -2454,7 +2460,13 @@ function _lineOperator(
             defaultSpanMetrics
         );
 
-        _clearOverflowedParagraphDrawings(ctx, lastPage, paragraphNonInlineSkeDrawings, isParagraphFirstShapedText);
+        _clearOverflowedParagraphDrawings(
+            ctx,
+            lastPage,
+            getLastPage(pages),
+            paragraphNonInlineSkeDrawings,
+            isParagraphFirstShapedText
+        );
 
         return;
     }
@@ -2646,7 +2658,9 @@ function __updateAndPositionDrawings(
         })
         .map((drawing) => {
             const { drawingOrigin, drawingId: id, aTop: top, aLeft: left, width, height, angle } = drawing;
-            const positionV = drawingOrigin.docTransform.positionV;
+            const { layoutType, docTransform: { positionV }, distT, distB, distL, distR } = drawingOrigin;
+            const isWrapSquare = layoutType === PositionedObjectLayoutType.WRAP_SQUARE;
+            const isWrapTopBottom = layoutType === PositionedObjectLayoutType.WRAP_TOP_AND_BOTTOM;
 
             return {
                 id,
@@ -2656,18 +2670,47 @@ function __updateAndPositionDrawings(
                 height,
                 angle,
                 behindDoc: drawingOrigin.behindDoc,
-                layoutType: drawingOrigin.layoutType,
-                effectExtent: drawingOrigin.layoutType === PositionedObjectLayoutType.WRAP_SQUARE ||
-                    drawingOrigin.layoutType === PositionedObjectLayoutType.WRAP_TOP_AND_BOTTOM
-                    ? drawingOrigin.effectExtent
-                    : undefined,
+                layoutType,
+                effectExtent: isWrapSquare || isWrapTopBottom ? drawingOrigin.effectExtent : undefined,
+                distT: isWrapSquare || isWrapTopBottom ? distT : undefined,
+                distB: isWrapSquare || isWrapTopBottom ? distB : undefined,
+                distL: isWrapSquare ? distL : undefined,
+                distR: isWrapSquare ? distR : undefined,
                 type: FloatObjectType.IMAGE,
                 positionV,
             };
         });
 
+    const page = column.parent?.parent;
+    const lockedCommittedIds = new Set<string>();
+    if (!skipRelayoutCheck && page != null) {
+        for (const floatObject of floatObjects) {
+            const cached = ctx.floatObjectsCache.get(floatObject.id);
+            if (
+                cached != null
+                && cached.page === page
+                && cached.count >= FLOAT_OBJECT_RELAYOUT_LIMIT
+                && page.skeDrawings.has(floatObject.id)
+            ) {
+                lockedCommittedIds.add(floatObject.id);
+            }
+        }
+    }
+
     if (!skipRelayoutCheck) {
         _reLayoutCheck(ctx, floatObjects, column, paragraphIndex);
+    }
+
+    // Keep committed drawing geometry when relayout limit refused a move so
+    // finalized text lines and published drawing bounds stay consistent.
+    if (lockedCommittedIds.size > 0) {
+        for (const drawingId of lockedCommittedIds) {
+            drawings.delete(drawingId);
+        }
+    }
+
+    if (drawings.size === 0) {
+        return;
     }
 
     __updateDrawingPosition(
@@ -3219,13 +3262,8 @@ function _isFloatTouchingLineWithoutOverlap(
         return floatObject.top >= lineTop + lineHeight || floatObject.top + floatObject.height <= lineTop;
     }
     if (floatObject.layoutType === PositionedObjectLayoutType.WRAP_TOP_AND_BOTTOM) {
-        const { top: oTop, height: oHeight, left: oLeft, width: oWidth, angle = 0 } = floatObject;
-        const { top = oTop, height = oHeight } = angle !== 0
-            ? getBoundingBox(angle, oLeft, oWidth, oTop, oHeight)
-            : { top: oTop, height: oHeight };
-        const extent = floatObject.effectExtent;
-        return top - (extent?.top ?? 0) >= lineTop + lineHeight
-            || top + height + (extent?.bottom ?? 0) <= lineTop;
+        const bounds = getFloatObjectWrapBounds(floatObject);
+        return bounds.top >= lineTop + lineHeight || bounds.bottom <= lineTop;
     }
     return false;
 }
@@ -3375,7 +3413,10 @@ function checkRelativeDrawingNeedRePosition(ctx: ILayoutContext, floatObject: IF
         // and when the error is within 5 pixels on both axes, there is no need to re-layout.
         if (
             count < FLOAT_OBJECT_RELAYOUT_LIMIT
-            && (Math.abs(floatObject.top - prevObject.top) > 5 || Math.abs(floatObject.left - prevObject.left) > 5)
+            && (
+                Math.abs(floatObject.top - prevObject.top) > FLOAT_OBJECT_REPOSITION_TOLERANCE
+                || Math.abs(floatObject.left - prevObject.left) > FLOAT_OBJECT_REPOSITION_TOLERANCE
+            )
         ) {
             return true;
         }

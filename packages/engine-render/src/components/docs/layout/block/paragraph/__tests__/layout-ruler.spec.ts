@@ -54,6 +54,7 @@ import { DocumentSkeleton } from '../../../doc-skeleton';
 import { Lang } from '../../../hyphenation/lang';
 import { BreakPointType } from '../../../line-breaker/break';
 import { createSkeletonCustomBlockGlyph } from '../../../model/glyph';
+import { getFloatObjectWrapBounds } from '../../../model/line';
 import { createSkeletonSection } from '../../../model/section';
 import { FontCache } from '../../../shaping-engine/font-cache';
 import { clearFontCreateConfigCache, updateBlockIndex, updateInlineDrawingCoordsAndBorder } from '../../../tools';
@@ -5922,6 +5923,16 @@ describe('layout-ruler', () => {
             expect(secondColumn).toBeDefined();
             const secondColLines = secondColumn.lines.filter((line) => line.paragraphIndex === content.length);
             expect(secondColLines.length).toBeGreaterThan(1);
+            const firstColText = firstColumn.lines
+                .flatMap((line) => line.divides.flatMap((divide) => divide.glyphGroup.map((glyph) => glyph.content)))
+                .join('');
+            const secondColGlyphs = secondColLines.flatMap((line) => line.divides.flatMap((divide) => divide.glyphGroup));
+            const secondColText = secondColGlyphs.map((glyph) => glyph.content).join('');
+            expect(firstColText).toContain('First col');
+            expect((secondColText.match(/word /g) ?? []).length).toBe(24);
+            expect(secondColText).toContain('tail');
+            expect(secondColGlyphs.filter((glyph) => glyph.streamType === DataStreamTreeTokenType.CUSTOM_BLOCK)).toHaveLength(1);
+            expect(page.skeDrawings.size).toBe(1);
             const drawing = page.skeDrawings.get('col2-drawing')!;
             expect(drawing).toBeDefined();
             expect(drawing.aTop).toBeCloseTo(0, 2);
@@ -5934,5 +5945,268 @@ describe('layout-ruler', () => {
             bed.viewModel.dispose();
             bed.dataModel.dispose();
         }
+    });
+
+    it('preserves full text, unique drawing, and non-overlapping wrap across two-column overflow heights in sync and incremental layout', () => {
+        const runCase = (
+            pageHeight: number,
+            anchor: 'late' | 'fixedA' | 'fixedB',
+            includeEnd: boolean,
+            mode: 'sync' | 'incremental'
+        ) => {
+            const prefix = 'word '.repeat(24);
+            const content = `${prefix}${DataStreamTreeTokenType.CUSTOM_BLOCK}${includeEnd ? 'END' : ''}`;
+            const drawingIndex = prefix.length;
+            const positionH = anchor === 'late'
+                ? { relativeFrom: ObjectRelativeFromH.COLUMN, posOffset: 0 }
+                : { relativeFrom: ObjectRelativeFromH.PAGE, posOffset: anchor === 'fixedA' ? 0 : 220 };
+            const positionV = anchor === 'late'
+                ? { relativeFrom: ObjectRelativeFromV.PARAGRAPH, posOffset: 0 }
+                : { relativeFrom: ObjectRelativeFromV.PAGE, posOffset: 0 };
+            const bed = createParagraphLayoutTestBed(content, {
+                documentStyle: {
+                    documentFlavor: DocumentFlavor.TRADITIONAL,
+                    pageSize: { width: 420, height: pageHeight },
+                    marginLeft: 0,
+                    marginRight: 0,
+                    marginTop: 0,
+                    marginBottom: 0,
+                },
+                body: {
+                    paragraphs: [{
+                        startIndex: content.length,
+                        paragraphId: 'p0',
+                        paragraphStyle: {
+                            lineSpacing: 20,
+                            spacingRule: SpacingRule.EXACT,
+                            snapToGrid: BooleanNumber.FALSE,
+                        },
+                    }],
+                    sectionBreaks: [{
+                        sectionId: 'two-col',
+                        startIndex: content.length + 1,
+                        columnProperties: [
+                            { width: 200, paddingEnd: 20 },
+                            { width: 200, paddingEnd: 0 },
+                        ],
+                    }],
+                    customBlocks: [{ startIndex: drawingIndex, blockId: 'float-1' }],
+                },
+                drawings: {
+                    'float-1': {
+                        drawingId: 'float-1',
+                        layoutType: PositionedObjectLayoutType.WRAP_TOP_AND_BOTTOM,
+                        behindDoc: BooleanNumber.FALSE,
+                        distL: 0,
+                        distR: 0,
+                        distT: 0,
+                        distB: 0,
+                        docTransform: {
+                            size: { width: 180, height: 40 },
+                            positionH,
+                            positionV,
+                            angle: 0,
+                        },
+                    },
+                },
+            });
+            const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+            try {
+                if (mode === 'sync') {
+                    skeleton.calculate();
+                } else {
+                    const generation = skeleton.startIncrementalLayout();
+                    let progress = skeleton.stepIncrementalLayout(generation, 0);
+                    for (let step = 0; step < 1_000 && !progress.complete && !progress.cancelled; step++) {
+                        progress = skeleton.stepIncrementalLayout(generation, 0);
+                    }
+                    expect(progress).toMatchObject({ complete: true, cancelled: false });
+                }
+                const pages = skeleton.getSkeletonData()!.pages;
+                const allLines = pages.flatMap((page) =>
+                    page.sections.flatMap((section) =>
+                        section.columns.flatMap((column) =>
+                            column.lines.map((line) => ({ page, section, column, line }))
+                        )
+                    )
+                );
+                const allGlyphs = allLines.flatMap(({ line }) => line.divides.flatMap((divide) => divide.glyphGroup));
+                const text = allGlyphs.map((glyph) => glyph.content).join('');
+                const wordCount = (text.match(/word /g) ?? []).length;
+                const markerCount = allGlyphs.filter((glyph) => glyph.streamType === DataStreamTreeTokenType.CUSTOM_BLOCK).length;
+                const drawings = pages.flatMap((page) => [...page.skeDrawings.values()].map((drawing) => ({ page, drawing })));
+                let overlappingLines = 0;
+                for (const { page, section, column, line } of allLines) {
+                    const hasVisibleText = line.divides.some((divide) =>
+                        divide.glyphGroup.some((glyph) => glyph.content.trim().length > 0 && glyph.content !== DataStreamTreeTokenType.CUSTOM_BLOCK)
+                    );
+                    if (!hasVisibleText) {
+                        continue;
+                    }
+                    const lineTop = section.top + line.top;
+                    const lineBottom = lineTop + line.lineHeight;
+                    const colLeft = column.left;
+                    const colRight = colLeft + column.width;
+                    for (const drawing of page.skeDrawings.values()) {
+                        const horizOverlap = drawing.aLeft < colRight && drawing.aLeft + drawing.width > colLeft;
+                        const vertOverlap = drawing.aTop < lineBottom && drawing.aTop + drawing.height > lineTop;
+                        if (horizOverlap && vertOverlap) {
+                            overlappingLines++;
+                        }
+                    }
+                }
+                return {
+                    pages: pages.length,
+                    lines: allLines.length,
+                    wordCount,
+                    markerCount,
+                    hasEnd: includeEnd ? text.includes('END') : true,
+                    drawingCount: drawings.length,
+                    drawings: drawings.map(({ page, drawing }) => `p${page.pageNumber}:${drawing.aLeft}/${drawing.aTop}`),
+                    overlappingLines,
+                };
+            } finally {
+                skeleton.dispose();
+                bed.viewModel.dispose();
+                bed.dataModel.dispose();
+            }
+        };
+
+        const failures: string[] = [];
+        for (const height of [99, 100, 101, 119, 120, 121, 139, 140, 160]) {
+            for (const anchor of ['late', 'fixedA', 'fixedB'] as const) {
+                for (const includeEnd of [false, true]) {
+                    for (const mode of ['sync', 'incremental'] as const) {
+                        const result = runCase(height, anchor, includeEnd, mode);
+                        if (
+                            result.wordCount !== 24
+                            || result.markerCount !== 1
+                            || !result.hasEnd
+                            || result.drawingCount !== 1
+                            || result.overlappingLines !== 0
+                        ) {
+                            failures.push(`h=${height} ${anchor} end=${includeEnd} ${mode}: ${JSON.stringify(result)}`);
+                        }
+                    }
+                }
+            }
+        }
+        expect(failures).toEqual([]);
+    });
+
+    it('respects distT and distB on late top-bottom floats during relayout collision detection', () => {
+        const runDistCase = (
+            posOffsetV: number,
+            distT: number,
+            relativeV: ObjectRelativeFromV,
+            distB = 0,
+            angle = 0
+        ) => {
+            const prefix = 'word '.repeat(24);
+            const content = `${prefix}${DataStreamTreeTokenType.CUSTOM_BLOCK}END`;
+            const drawingIndex = prefix.length;
+            const bed = createParagraphLayoutTestBed(content, {
+                documentStyle: {
+                    documentFlavor: DocumentFlavor.TRADITIONAL,
+                    pageSize: { width: 420, height: 400 },
+                    marginLeft: 0,
+                    marginRight: 0,
+                    marginTop: 0,
+                    marginBottom: 0,
+                },
+                body: {
+                    paragraphs: [{
+                        startIndex: content.length,
+                        paragraphId: 'p0',
+                        paragraphStyle: {
+                            lineSpacing: 20,
+                            spacingRule: SpacingRule.EXACT,
+                            snapToGrid: BooleanNumber.FALSE,
+                        },
+                    }],
+                    sectionBreaks: [{
+                        sectionId: 'two-col',
+                        startIndex: content.length + 1,
+                        columnProperties: [
+                            { width: 200, paddingEnd: 20 },
+                            { width: 200, paddingEnd: 0 },
+                        ],
+                    }],
+                    customBlocks: [{ startIndex: drawingIndex, blockId: 'dist-float' }],
+                },
+                drawings: {
+                    'dist-float': {
+                        drawingId: 'dist-float',
+                        layoutType: PositionedObjectLayoutType.WRAP_TOP_AND_BOTTOM,
+                        behindDoc: BooleanNumber.FALSE,
+                        distL: 0,
+                        distR: 0,
+                        distT,
+                        distB,
+                        docTransform: {
+                            size: { width: 180, height: 40 },
+                            positionH: {
+                                relativeFrom: relativeV === ObjectRelativeFromV.PAGE ? ObjectRelativeFromH.PAGE : ObjectRelativeFromH.COLUMN,
+                                posOffset: 0,
+                            },
+                            positionV: { relativeFrom: relativeV, posOffset: posOffsetV },
+                            angle,
+                        },
+                    },
+                },
+            });
+            const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+            try {
+                skeleton.calculate();
+                const page = skeleton.getSkeletonData()!.pages[0];
+                const col1Lines = page.sections[0].columns[0].lines;
+                const drawing = page.skeDrawings.get('dist-float')!;
+                expect(drawing).toBeDefined();
+                const exclusion = getFloatObjectWrapBounds({
+                    top: drawing.aTop,
+                    left: drawing.aLeft,
+                    width: drawing.width,
+                    height: drawing.height,
+                    angle: drawing.angle,
+                    effectExtent: drawing.drawingOrigin.effectExtent,
+                    distT,
+                    distB,
+                });
+                for (const line of col1Lines) {
+                    const lineBottom = line.top + line.lineHeight;
+                    expect(
+                        lineBottom <= exclusion.top || line.top >= exclusion.bottom,
+                        `line [${line.top}, ${lineBottom}) intrudes into [${exclusion.top}, ${exclusion.bottom}) (posV=${posOffsetV}, distT=${distT}, distB=${distB}, angle=${angle})`
+                    ).toBe(true);
+                }
+                return { lineTops: col1Lines.map((line) => line.top), drawingTop: drawing.aTop, exclusion };
+            } finally {
+                skeleton.dispose();
+                bed.viewModel.dispose();
+                bed.dataModel.dispose();
+            }
+        };
+
+        const withDist110 = runDistCase(110, 15, ObjectRelativeFromV.PAGE);
+        expect(withDist110.lineTops[4]).toBeGreaterThanOrEqual(150);
+
+        const withDistBottom = runDistCase(110, 15, ObjectRelativeFromV.PAGE, 12);
+        expect(withDistBottom.lineTops[4]).toBeGreaterThanOrEqual(162);
+
+        const withoutDist110 = runDistCase(110, 0, ObjectRelativeFromV.PAGE);
+        expect(withoutDist110.lineTops[4]).toBeCloseTo(80, 2);
+
+        // Pure boundary touch at y=100 without distT keeps line [80, 100) intact.
+        const touchingOnly = runDistCase(100, 0, ObjectRelativeFromV.PAGE);
+        expect(touchingOnly.lineTops[4]).toBeCloseTo(80, 2);
+
+        const withDist101 = runDistCase(101, 15, ObjectRelativeFromV.PARAGRAPH);
+        expect(withDist101.lineTops[4]).toBeGreaterThanOrEqual(141);
+
+        const withDist105 = runDistCase(105, 15, ObjectRelativeFromV.PARAGRAPH);
+        expect(withDist105.lineTops[4]).toBeGreaterThanOrEqual(145);
+
+        const rotatedWithDist = runDistCase(110, 10, ObjectRelativeFromV.PAGE, 10, 30);
+        expect(rotatedWithDist.lineTops[4]).toBeGreaterThanOrEqual(rotatedWithDist.exclusion.bottom);
     });
 });

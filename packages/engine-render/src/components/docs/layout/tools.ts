@@ -2118,6 +2118,10 @@ export interface IFloatObject {
     behindDoc?: BooleanNumber;
     layoutType?: PositionedObjectLayoutType;
     effectExtent?: IDocDrawingBase['effectExtent'];
+    distT?: number;
+    distB?: number;
+    distL?: number;
+    distR?: number;
     type: FloatObjectType;
     positionV: IObjectPositionV;
 }

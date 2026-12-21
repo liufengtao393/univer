@@ -744,6 +744,25 @@ export function setLineMarginBottom(line: IDocumentSkeletonLine, marginBottom: n
     line.marginBottom = marginBottom;
 }
 
+export function getFloatObjectWrapBounds(
+    floatObject: Pick<IFloatObject, 'top' | 'left' | 'width' | 'height' | 'angle' | 'effectExtent' | 'distT' | 'distB' | 'distL' | 'distR'>
+) {
+    const { top: oTop, height: oHeight, left: oLeft, width: oWidth, angle = 0 } = floatObject;
+    const { top = oTop, left = oLeft, width = oWidth, height = oHeight } = getBoundingBox(angle, oLeft, oWidth, oTop, oHeight);
+    const extent = floatObject.effectExtent;
+    const topPad = (extent?.top ?? 0) + (floatObject.distT ?? 0);
+    const bottomPad = (extent?.bottom ?? 0) + (floatObject.distB ?? 0);
+    const leftPad = (extent?.left ?? 0) + (floatObject.distL ?? 0);
+    const rightPad = (extent?.right ?? 0) + (floatObject.distR ?? 0);
+
+    return {
+        top: top - topPad,
+        bottom: top + height + bottomPad,
+        left: left - leftPad,
+        right: left + width + rightPad,
+    };
+}
+
 export function collisionDetection(
     floatObject: IFloatObject,
     lineHeight: number,
@@ -751,16 +770,13 @@ export function collisionDetection(
     columnLeft: number,
     columnWidth: number
 ) {
-    const { top: oTop, height: oHeight, left: oLeft, width: oWidth, angle = 0 } = floatObject;
+    const bounds = getFloatObjectWrapBounds(floatObject);
 
-    const { top = 0, left = 0, width = 0, height = 0 } = getBoundingBox(angle, oLeft, oWidth, oTop, oHeight);
-    const extent = floatObject.effectExtent;
-
-    if (top + height + (extent?.bottom ?? 0) < lineTop || top - (extent?.top ?? 0) > lineHeight + lineTop) {
+    if (bounds.bottom < lineTop || bounds.top > lineHeight + lineTop) {
         return false;
     }
 
-    if (left + width + (extent?.right ?? 0) < columnLeft || left - (extent?.left ?? 0) > columnLeft + columnWidth) {
+    if (bounds.right < columnLeft || bounds.left > columnLeft + columnWidth) {
         return false;
     }
 
