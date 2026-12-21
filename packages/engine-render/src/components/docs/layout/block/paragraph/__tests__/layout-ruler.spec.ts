@@ -6094,6 +6094,241 @@ describe('layout-ruler', () => {
         expect(failures).toEqual([]);
     });
 
+    it('preserves full text, unique drawing, and non-overlapping wrap across cross-page two-column reflows in sync and incremental layout', () => {
+        const runCrossPageCase = (
+            pageHeight: number,
+            wordTotal: number,
+            mode: 'sync' | 'incremental',
+            leadingParagraphText?: string
+        ) => {
+            const leadingPrefix = leadingParagraphText ? `${leadingParagraphText}\r` : '';
+            const prefix = 'word '.repeat(wordTotal);
+            const content = `${leadingPrefix}${prefix}${DataStreamTreeTokenType.CUSTOM_BLOCK}`;
+            const drawingIndex = leadingPrefix.length + prefix.length;
+            const paragraphs = leadingParagraphText
+                ? [
+                    {
+                        startIndex: leadingParagraphText.length,
+                        paragraphId: 'p-leading',
+                        paragraphStyle: {
+                            lineSpacing: 20,
+                            spacingRule: SpacingRule.EXACT,
+                            snapToGrid: BooleanNumber.FALSE,
+                        },
+                    },
+                    {
+                        startIndex: content.length,
+                        paragraphId: 'p0',
+                        paragraphStyle: {
+                            lineSpacing: 20,
+                            spacingRule: SpacingRule.EXACT,
+                            snapToGrid: BooleanNumber.FALSE,
+                        },
+                    },
+                ]
+                : [{
+                    startIndex: content.length,
+                    paragraphId: 'p0',
+                    paragraphStyle: {
+                        lineSpacing: 20,
+                        spacingRule: SpacingRule.EXACT,
+                        snapToGrid: BooleanNumber.FALSE,
+                    },
+                }];
+            const bed = createParagraphLayoutTestBed(content, {
+                documentStyle: {
+                    documentFlavor: DocumentFlavor.TRADITIONAL,
+                    pageSize: { width: 420, height: pageHeight },
+                    marginLeft: 0,
+                    marginRight: 0,
+                    marginTop: 0,
+                    marginBottom: 0,
+                },
+                body: {
+                    paragraphs,
+                    sectionBreaks: [{
+                        sectionId: 'two-col-cross-page',
+                        startIndex: content.length + 1,
+                        columnProperties: [
+                            { width: 200, paddingEnd: 20 },
+                            { width: 200, paddingEnd: 0 },
+                        ],
+                    }],
+                    customBlocks: [{ startIndex: drawingIndex, blockId: 'float-1' }],
+                },
+                drawings: {
+                    'float-1': {
+                        drawingId: 'float-1',
+                        layoutType: PositionedObjectLayoutType.WRAP_TOP_AND_BOTTOM,
+                        behindDoc: BooleanNumber.FALSE,
+                        distL: 0,
+                        distR: 0,
+                        distT: 0,
+                        distB: 0,
+                        docTransform: {
+                            size: { width: 180, height: 40 },
+                            positionH: { relativeFrom: ObjectRelativeFromH.COLUMN, posOffset: 0 },
+                            positionV: { relativeFrom: ObjectRelativeFromV.PARAGRAPH, posOffset: 0 },
+                            angle: 0,
+                        },
+                    },
+                },
+            });
+            const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+            try {
+                if (mode === 'sync') {
+                    skeleton.calculate();
+                } else {
+                    const generation = skeleton.startIncrementalLayout();
+                    let progress = skeleton.stepIncrementalLayout(generation, 0);
+                    for (let step = 0; step < 2_000 && !progress.complete && !progress.cancelled; step++) {
+                        progress = skeleton.stepIncrementalLayout(generation, 0);
+                    }
+                    expect(progress).toMatchObject({ complete: true, cancelled: false });
+                }
+                const pages = skeleton.getSkeletonData()!.pages;
+                const allLines = pages.flatMap((page) =>
+                    page.sections.flatMap((section) =>
+                        section.columns.flatMap((column) =>
+                            column.lines.map((line) => ({ page, section, column, line }))
+                        )
+                    )
+                );
+                const allGlyphs = allLines.flatMap(({ line }) => line.divides.flatMap((divide) => divide.glyphGroup));
+                const text = allGlyphs.map((glyph) => glyph.content).join('');
+                const wordCount = (text.match(/word /g) ?? []).length;
+                const markerCount = allGlyphs.filter((glyph) => glyph.streamType === DataStreamTreeTokenType.CUSTOM_BLOCK).length;
+                const drawings = pages.flatMap((page) => [...page.skeDrawings.values()].map((drawing) => ({ page, drawing })));
+                let overlappingLines = 0;
+                for (const { page, section, column, line } of allLines) {
+                    const hasVisibleText = line.divides.some((divide) =>
+                        divide.glyphGroup.some((glyph) => glyph.content.trim().length > 0 && glyph.content !== DataStreamTreeTokenType.CUSTOM_BLOCK)
+                    );
+                    if (!hasVisibleText) {
+                        continue;
+                    }
+                    const lineTop = section.top + line.top;
+                    const lineBottom = lineTop + line.lineHeight;
+                    const colLeft = column.left;
+                    const colRight = colLeft + column.width;
+                    for (const drawing of page.skeDrawings.values()) {
+                        const horizOverlap = drawing.aLeft < colRight && drawing.aLeft + drawing.width > colLeft;
+                        const vertOverlap = drawing.aTop < lineBottom && drawing.aTop + drawing.height > lineTop;
+                        if (horizOverlap && vertOverlap) {
+                            overlappingLines++;
+                        }
+                    }
+                }
+                return {
+                    pages: pages.length,
+                    lines: allLines.length,
+                    wordCount,
+                    hasLeading: leadingParagraphText ? text.startsWith(leadingParagraphText) : true,
+                    markerCount,
+                    drawingCount: drawings.length,
+                    drawings: drawings.map(({ page, drawing }) => `p${page.pageNumber}:${drawing.aLeft}/${drawing.aTop}`),
+                    overlappingLines,
+                };
+            } finally {
+                skeleton.dispose();
+                bed.viewModel.dispose();
+                bed.dataModel.dispose();
+            }
+        };
+
+        const cases: Array<[number, number]> = [
+            // Cross-page p1 <-> p2 oscillation boundaries (including 799/389 provisional-anchor edge)
+            [99, 26],
+            [100, 38],
+            [100, 39],
+            [100, 40],
+            [101, 39],
+            [119, 39],
+            [120, 49],
+            [139, 49],
+            [140, 59],
+            [160, 69],
+            [400, 189],
+            [600, 289],
+            [799, 389],
+            [800, 389],
+            [801, 389],
+            // Cross-page continuation-page top overlap cases
+            [80, 41],
+            [80, 44],
+            [100, 51],
+            [100, 54],
+            [100, 56],
+            [100, 59],
+            [120, 61],
+            [120, 64],
+            [120, 66],
+            [120, 69],
+            [120, 74],
+            [140, 71],
+            [140, 74],
+            [140, 76],
+            [140, 79],
+            [140, 84],
+            [160, 81],
+            [160, 84],
+            [160, 86],
+            [160, 89],
+            [160, 94],
+            [400, 201],
+            [400, 204],
+            [400, 206],
+            [400, 209],
+            [400, 214],
+            [800, 401],
+            [800, 404],
+            [800, 406],
+            [800, 409],
+            [800, 414],
+            // Continuation-page column bounce (p2 col0 <-> col1) and 3-page oscillation (p2 <-> p3)
+            [100, 69],
+            [100, 89],
+        ];
+        const failures: string[] = [];
+        for (const [height, words] of cases) {
+            const syncResult = runCrossPageCase(height, words, 'sync');
+            const incResult = runCrossPageCase(height, words, 'incremental');
+            for (const [mode, result] of [['sync', syncResult], ['incremental', incResult]] as const) {
+                if (
+                    result.wordCount !== words
+                    || result.markerCount !== 1
+                    || result.drawingCount !== 1
+                    || result.overlappingLines !== 0
+                ) {
+                    failures.push(`h=${height} w=${words} ${mode}: ${JSON.stringify(result)}`);
+                }
+            }
+            if (
+                syncResult.pages !== incResult.pages
+                || syncResult.lines !== incResult.lines
+                || syncResult.drawings.join(',') !== incResult.drawings.join(',')
+            ) {
+                failures.push(`h=${height} w=${words} mismatch sync=${JSON.stringify(syncResult)} inc=${JSON.stringify(incResult)}`);
+            }
+        }
+        // Multi-paragraph case: preceding paragraph stays on p1 without zombie-page page-break side effects.
+        const multiSync = runCrossPageCase(100, 34, 'sync', 'lead');
+        const multiInc = runCrossPageCase(100, 34, 'incremental', 'lead');
+        for (const [mode, result] of [['sync', multiSync], ['incremental', multiInc]] as const) {
+            if (
+                !result.hasLeading
+                || result.wordCount !== 34
+                || result.markerCount !== 1
+                || result.drawingCount !== 1
+                || result.overlappingLines !== 0
+                || result.pages > 2
+            ) {
+                failures.push(`multi ${mode}: ${JSON.stringify(result)}`);
+            }
+        }
+        expect(failures).toEqual([]);
+    });
+
     it('respects distT and distB on late top-bottom floats during relayout collision detection', () => {
         const runDistCase = (
             posOffsetV: number,

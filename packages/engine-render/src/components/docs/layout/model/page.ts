@@ -46,6 +46,7 @@ import {
     getLastLine,
     getPositionVertical,
     resetContext,
+    restoreDetachedFloatDrawings,
     updateBlockIndex,
     updateInlineDrawingCoordsAndBorder,
 } from '../tools';
@@ -270,6 +271,7 @@ export function createSkeletonPage(
     );
     newSection.parent = page;
     sections.push(newSection);
+    restoreDetachedFloatDrawings(ctx, page);
 
     return page;
 }

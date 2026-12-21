@@ -66,6 +66,7 @@ import type {
     IDocumentSkeletonCached,
     IDocumentSkeletonColumn,
     IDocumentSkeletonDivide,
+    IDocumentSkeletonDrawing,
     IDocumentSkeletonFontStyle,
     IDocumentSkeletonGlyph,
     IDocumentSkeletonHeaderFooter,
@@ -2205,6 +2206,13 @@ export interface ILayoutContext {
         count: number;
         page: IDocumentSkeletonPage;
         floatObject: IFloatObject;
+        skeDrawing?: IDocumentSkeletonDrawing;
+        detached?: boolean;
+        locked?: boolean;
+    }>;
+    floatObjectMigrationHistory?: Map<string, {
+        count: number;
+        visitedPages: Set<number>;
     }>;
     paragraphConfigCache: Map<string, Map<number, IParagraphConfig>>;
     paragraphConfigCheckpoint?: Map<string, Map<number, IParagraphConfig | undefined>>;
@@ -2465,6 +2473,50 @@ export function prepareSectionBreakConfig(ctx: ILayoutContext, nodeIndex: number
 export function resetContext(ctx: ILayoutContext) {
     ctx.isDirty = false;
     ctx.skeleton.drawingAnchor?.clear();
+}
+
+export function markDetachedFloatObjects(
+    ctx: Pick<ILayoutContext, 'floatObjectsCache'>,
+    removedPages: readonly IDocumentSkeletonPage[]
+): void {
+    if (removedPages.length === 0 || ctx.floatObjectsCache.size === 0) {
+        return;
+    }
+    const removedSet = new Set(removedPages);
+    for (const [id, entry] of ctx.floatObjectsCache) {
+        if (!removedSet.has(entry.page)) {
+            continue;
+        }
+        if (entry.skeDrawing == null) {
+            entry.skeDrawing = entry.page.skeDrawings.get(id);
+        }
+        entry.detached = true;
+    }
+}
+
+export function restoreDetachedFloatDrawings(
+    ctx: Pick<ILayoutContext, 'floatObjectsCache'>,
+    page: IDocumentSkeletonPage
+): void {
+    if (ctx.floatObjectsCache == null || ctx.floatObjectsCache.size === 0) {
+        return;
+    }
+    for (const [id, entry] of ctx.floatObjectsCache) {
+        if (
+            entry.detached === true
+            && entry.skeDrawing != null
+            && entry.page !== page
+            && entry.page.type === page.type
+            && entry.page.segmentId === page.segmentId
+            && entry.page.pageNumber === page.pageNumber
+        ) {
+            if (!page.skeDrawings.has(id)) {
+                page.skeDrawings.set(id, entry.skeDrawing);
+            }
+            entry.page = page;
+            entry.detached = false;
+        }
+    }
 }
 
 export function mergeByV<T = unknown>(object: unknown, originObject: unknown, type: 'max' | 'min') {

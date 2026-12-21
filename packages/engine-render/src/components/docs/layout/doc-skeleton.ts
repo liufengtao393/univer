@@ -169,6 +169,7 @@ import {
     getLastSection,
     getNullSkeleton,
     getPageFromPath,
+    markDetachedFloatObjects,
     prepareSectionBreakConfig,
     resetContext,
     setPageParent,
@@ -1470,6 +1471,7 @@ interface IIncrementalParagraphCheckpoint {
     layoutStartPointer: ILayoutContext['layoutStartPointer'];
     isDirty: boolean;
     floatObjectsCache: ILayoutContext['floatObjectsCache'];
+    floatObjectMigrationHistory?: ILayoutContext['floatObjectMigrationHistory'];
     paragraphConfigChanges: NonNullable<ILayoutContext['paragraphConfigCheckpoint']>;
     sectionBreakConfigCache: ILayoutContext['sectionBreakConfigCache'];
     paragraphsOpenNewPage: ILayoutContext['paragraphsOpenNewPage'];
@@ -7675,6 +7677,14 @@ export class DocumentSkeleton extends Skeleton {
             floatObjectsCache: new Map(
                 [...ctx.floatObjectsCache].map(([key, value]) => [key, { ...value }])
             ),
+            floatObjectMigrationHistory: ctx.floatObjectMigrationHistory == null
+                ? undefined
+                : new Map(
+                    [...ctx.floatObjectMigrationHistory].map(([key, value]) => [
+                        key,
+                        { count: value.count, visitedPages: new Set(value.visitedPages) },
+                    ])
+                ),
             // Only entries written by the provisional paragraph or its table
             // need restoring. Keep prior configs for pagination rewinds.
             paragraphConfigChanges: new Map(),
@@ -7712,6 +7722,12 @@ export class DocumentSkeleton extends Skeleton {
         Object.assign(ctx.layoutStartPointer, checkpoint.layoutStartPointer);
         ctx.isDirty = checkpoint.isDirty;
         replaceMap(ctx.floatObjectsCache, checkpoint.floatObjectsCache);
+        if (checkpoint.floatObjectMigrationHistory == null) {
+            ctx.floatObjectMigrationHistory = undefined;
+        } else {
+            ctx.floatObjectMigrationHistory ??= new Map();
+            replaceMap(ctx.floatObjectMigrationHistory, checkpoint.floatObjectMigrationHistory);
+        }
         for (const [segmentId, changes] of checkpoint.paragraphConfigChanges) {
             const configs = ctx.paragraphConfigCache.get(segmentId);
             if (configs == null) continue;
@@ -7915,7 +7931,8 @@ export class DocumentSkeleton extends Skeleton {
 
         // A float can invalidate a paragraph on an earlier page, outside the
         // single block passed to dealWithSection in this scheduler slice.
-        rollbackSectionPages(layoutAnchor, ctx.skeleton.pages, getRetainedFloatTableIds(ctx, ''));
+        const removedPages = rollbackSectionPages(layoutAnchor, ctx.skeleton.pages, getRetainedFloatTableIds(ctx, ''));
+        markDetachedFloatObjects(ctx, removedPages);
         state.sectionIndex = sectionIndex;
         state.paragraphIndex = paragraphIndex;
         state.sectionInitialized = false;
