@@ -88,7 +88,7 @@ describe('layout-ruler', () => {
                 renderConfig: { zeroWidthParagraphBreak: BooleanNumber.TRUE },
             },
         });
-        const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+        const skeleton = bed.injector.get(DocumentSkeleton);
         try {
             skeleton.calculate();
             const lines = skeleton.getSkeletonData()!.pages.flatMap((page) => page.sections.flatMap((section) => section.columns.flatMap((column) => column.lines)));
@@ -97,9 +97,7 @@ describe('layout-ruler', () => {
             expect(lines.length).toBeGreaterThan(1000);
             expect(lines.every((line) => line.divides.every((divide) => divide.glyphGroup.every((glyph) => glyph.left + glyph.width <= divide.width + 3)))).toBe(true);
         } finally {
-            skeleton.dispose();
-            bed.viewModel.dispose();
-            bed.dataModel.dispose();
+            bed.injector.dispose();
         }
     });
 
@@ -117,7 +115,7 @@ describe('layout-ruler', () => {
             },
             body: { textRuns: [{ st: 0, ed: 20, ts: { fs: 12 } }, { st: 20, ed: 40, ts: { fs: 30 } }] },
         });
-        const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+        const skeleton = bed.injector.get(DocumentSkeleton);
         try {
             skeleton.calculate();
             const lines = skeleton.getSkeletonData()!.pages.flatMap((page) => page.sections.flatMap((section) => section.columns.flatMap((column) => column.lines)));
@@ -126,9 +124,7 @@ describe('layout-ruler', () => {
             expect(lines.slice(1).map((line) => line.contentHeight)).toEqual(lines.slice(1).map(() => lines[0].contentHeight));
         } finally {
             measure.mockRestore();
-            skeleton.dispose();
-            bed.viewModel.dispose();
-            bed.dataModel.dispose();
+            bed.injector.dispose();
         }
     });
 
@@ -166,7 +162,7 @@ describe('layout-ruler', () => {
                 },
             },
         });
-        const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+        const skeleton = bed.injector.get(DocumentSkeleton);
         try {
             skeleton.calculate();
             const lines = skeleton.getSkeletonData()!.pages.flatMap((page) => page.sections.flatMap((section) => section.columns.flatMap((column) => column.lines)));
@@ -178,9 +174,7 @@ describe('layout-ruler', () => {
                 expect(textDivides[0].left).toBeGreaterThanOrEqual(200);
             }
         } finally {
-            skeleton.dispose();
-            bed.viewModel.dispose();
-            bed.dataModel.dispose();
+            bed.injector.dispose();
         }
     });
 
@@ -274,7 +268,7 @@ describe('layout-ruler', () => {
             } },
         });
         const snapshot = JSON.stringify(bed.dataModel.getSnapshot());
-        const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+        const skeleton = bed.injector.get(DocumentSkeleton);
         try {
             if (incremental) {
                 const generation = skeleton.startIncrementalLayout();
@@ -308,8 +302,7 @@ describe('layout-ruler', () => {
             expect(table.rows[0].height).toBeCloseTo(lines.reduce((height, line) => height + line.lineHeight, 0));
             expect(JSON.stringify(bed.dataModel.getSnapshot())).toBe(snapshot);
         } finally {
-            bed.viewModel.dispose();
-            bed.dataModel.dispose();
+            bed.injector.dispose();
         }
     });
 
@@ -337,7 +330,7 @@ describe('layout-ruler', () => {
                 tableColumns: [{ size: { type: 0, width: { v: 200 } } }],
             } },
         });
-        const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+        const skeleton = bed.injector.get(DocumentSkeleton);
         try {
             if (incremental) {
                 const generation = skeleton.startIncrementalLayout();
@@ -363,8 +356,7 @@ describe('layout-ruler', () => {
             expect(emptyParagraph.top).toBeCloseTo(table.top + table.height + anchor.lineHeight);
             expect(bed.dataModel.getBody()?.dataStream).toBe(dataStream);
         } finally {
-            bed.viewModel.dispose();
-            bed.dataModel.dispose();
+            bed.injector.dispose();
         }
     });
 
@@ -397,7 +389,7 @@ describe('layout-ruler', () => {
             } },
         });
         try {
-            const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+            const skeleton = bed.injector.get(DocumentSkeleton);
             skeleton.calculate();
             const tables = skeleton.getSkeletonData()!.pages.flatMap((page) => [...page.skeTables.values()]);
             expect(tables).toHaveLength(1);
@@ -405,8 +397,7 @@ describe('layout-ruler', () => {
             expect(table.left).toBeCloseTo(expectedLeft);
             expect(table.top).toBeCloseTo(10);
         } finally {
-            bed.viewModel.dispose();
-            bed.dataModel.dispose();
+            bed.injector.dispose();
         }
     });
 
@@ -438,7 +429,7 @@ describe('layout-ruler', () => {
             } },
         });
         try {
-            const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+            const skeleton = bed.injector.get(DocumentSkeleton);
             skeleton.calculate();
             const page = skeleton.getSkeletonData()!.pages[0];
             const table = [...page.skeTables.values()][0];
@@ -448,8 +439,7 @@ describe('layout-ruler', () => {
             expect(lines.find((line) => text(line).includes('En'))!.top).toBeLessThan(table.top + table.height);
             expect(lines.find((line) => text(line).includes('Quintas'))!.top).toBeGreaterThanOrEqual(table.top + table.height);
         } finally {
-            bed.viewModel.dispose();
-            bed.dataModel.dispose();
+            bed.injector.dispose();
         }
     });
 
@@ -3513,7 +3503,7 @@ describe('layout-ruler', () => {
                 },
             });
             const sourceBefore = JSON.stringify(bed.dataModel.getSnapshot());
-            const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+            const skeleton = bed.injector.get(DocumentSkeleton);
             try {
                 if (incremental) {
                     const generation = skeleton.startIncrementalLayout();
@@ -3540,9 +3530,7 @@ describe('layout-ruler', () => {
                 }
                 expect(JSON.stringify(bed.dataModel.getSnapshot())).toBe(sourceBefore);
             } finally {
-                skeleton.dispose();
-                bed.viewModel.dispose();
-                bed.dataModel.dispose();
+                bed.injector.dispose();
             }
         }
     );
@@ -3703,7 +3691,7 @@ describe('layout-ruler', () => {
                 } },
             });
             try {
-                const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+                const skeleton = bed.injector.get(DocumentSkeleton);
                 if (incremental) {
                     const generation = skeleton.startIncrementalLayout();
                     let progress = skeleton.stepIncrementalLayout(generation, 0);
@@ -3716,8 +3704,7 @@ describe('layout-ruler', () => {
                 }
                 return skeleton.getSkeletonData()!.pages[0].skeTables.get('table')!.rows[0].height;
             } finally {
-                bed.viewModel.dispose();
-                bed.dataModel.dispose();
+                bed.injector.dispose();
             }
         });
         expect(heights[0] - heights[1]).toBeCloseTo(20);
@@ -3748,7 +3735,7 @@ describe('layout-ruler', () => {
             });
             const before = JSON.stringify(bed.dataModel.getSnapshot());
             try {
-                const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+                const skeleton = bed.injector.get(DocumentSkeleton);
                 skeleton.calculate();
                 const lines = skeleton.getSkeletonData()!.pages[0].sections[0].columns[0].lines;
                 const after = lines.find((line) => line.divides.some((divide) => divide.glyphGroup.some((glyph) => glyph.content.includes('A'))))!;
@@ -3756,8 +3743,7 @@ describe('layout-ruler', () => {
                 expect(JSON.stringify(bed.dataModel.getSnapshot())).toBe(before);
                 return after.top + after.marginTop + after.paddingTop + after.asc;
             } finally {
-                bed.viewModel.dispose();
-                bed.dataModel.dispose();
+                bed.injector.dispose();
             }
         });
         expect(positions[1]).toBeCloseTo(positions[0]);
@@ -3802,7 +3788,7 @@ describe('layout-ruler', () => {
                 ],
             },
         });
-        const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+        const skeleton = bed.injector.get(DocumentSkeleton);
         try {
             if (incremental) {
                 const generation = skeleton.startIncrementalLayout();
@@ -3820,9 +3806,7 @@ describe('layout-ruler', () => {
             expect(pages[1].sections[0].columns[0].lines[0].marginTop).toBe(Math.max(0, 12 - previousAfter));
             expect(bed.dataModel.getSnapshot().body!.paragraphs![1].paragraphStyle!.spaceAbove).toEqual({ v: 12 });
         } finally {
-            skeleton.dispose();
-            bed.viewModel.dispose();
-            bed.dataModel.dispose();
+            bed.injector.dispose();
         }
     });
 
@@ -3843,7 +3827,7 @@ describe('layout-ruler', () => {
             headers: { header: { headerId: 'header', body: storyBody } },
             footers: { footer: { footerId: 'footer', body: storyBody } },
         });
-        const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+        const skeleton = bed.injector.get(DocumentSkeleton);
         try {
             skeleton.calculate();
             const { skeHeaders, skeFooters } = skeleton.getSkeletonData()!;
@@ -3855,9 +3839,7 @@ describe('layout-ruler', () => {
                 expect(story.sections[0].columns[0].lines[1].top).toBeGreaterThanOrEqual(line.lineHeight);
             }
         } finally {
-            skeleton.dispose();
-            bed.viewModel.dispose();
-            bed.dataModel.dispose();
+            bed.injector.dispose();
         }
     });
 
@@ -5501,7 +5483,7 @@ describe('layout-ruler', () => {
                 },
             },
         });
-        const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+        const skeleton = bed.injector.get(DocumentSkeleton);
         try {
             skeleton.calculate();
             const page = skeleton.getSkeletonData()!.pages[0];
@@ -5512,9 +5494,7 @@ describe('layout-ruler', () => {
             expect(raised.aTop).toBeGreaterThanOrEqual(0);
             expect(tall.aTop).toBeGreaterThanOrEqual(0);
         } finally {
-            skeleton.dispose();
-            bed.viewModel.dispose();
-            bed.dataModel.dispose();
+            bed.injector.dispose();
         }
     });
 
@@ -5548,7 +5528,7 @@ describe('layout-ruler', () => {
                     },
                 },
             });
-            const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+            const skeleton = bed.injector.get(DocumentSkeleton);
             try {
                 skeleton.calculate();
                 const page = skeleton.getSkeletonData()!.pages[0];
@@ -5557,9 +5537,7 @@ describe('layout-ruler', () => {
                 expect(pic.aTop).toBeGreaterThanOrEqual(-1e-6);
                 expect(pic.aTop + pic.height).toBeLessThanOrEqual(line.top + line.lineHeight + 0.01);
             } finally {
-                skeleton.dispose();
-                bed.viewModel.dispose();
-                bed.dataModel.dispose();
+                bed.injector.dispose();
             }
         }
     });
@@ -5597,7 +5575,7 @@ describe('layout-ruler', () => {
                     },
                 },
             });
-            const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+            const skeleton = bed.injector.get(DocumentSkeleton);
             try {
                 skeleton.calculate();
                 const page = skeleton.getSkeletonData()!.pages[0];
@@ -5605,9 +5583,7 @@ describe('layout-ruler', () => {
                 const pic = page.skeDrawings.get('pic')!;
                 return { aTop: pic.aTop, lineHeight: line.lineHeight };
             } finally {
-                skeleton.dispose();
-                bed.viewModel.dispose();
-                bed.dataModel.dispose();
+                bed.injector.dispose();
             }
         };
 
@@ -5655,7 +5631,7 @@ describe('layout-ruler', () => {
                 'icon-80': makeDrawing('icon-80', 180),
             },
         });
-        const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+        const skeleton = bed.injector.get(DocumentSkeleton);
         try {
             skeleton.calculate();
             const page = skeleton.getSkeletonData()!.pages[0];
@@ -5664,9 +5640,7 @@ describe('layout-ruler', () => {
             expect(first.aTop).toBeCloseTo(32.224, 2);
             expect(second.aTop).toBeCloseTo(first.aTop, 2);
         } finally {
-            skeleton.dispose();
-            bed.viewModel.dispose();
-            bed.dataModel.dispose();
+            bed.injector.dispose();
         }
     });
 
@@ -5716,7 +5690,7 @@ describe('layout-ruler', () => {
                     'p2-drawing': makeTopBottom('p2-drawing', p2Height),
                 },
             });
-            const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+            const skeleton = bed.injector.get(DocumentSkeleton);
             try {
                 skeleton.calculate();
                 const page = skeleton.getSkeletonData()!.pages[0];
@@ -5742,9 +5716,7 @@ describe('layout-ruler', () => {
                     drawingBottom: p2Drawing.aTop + p2Drawing.height,
                 };
             } finally {
-                skeleton.dispose();
-                bed.viewModel.dispose();
-                bed.dataModel.dispose();
+                bed.injector.dispose();
             }
         };
 
@@ -5837,7 +5809,7 @@ describe('layout-ruler', () => {
                 },
             },
         });
-        const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+        const skeleton = bed.injector.get(DocumentSkeleton);
         try {
             skeleton.calculate();
             const columnLines = skeleton.getSkeletonData()!.pages[0].sections[0].columns[0].lines;
@@ -5861,9 +5833,7 @@ describe('layout-ruler', () => {
             expect(listGlyphs[2].fontStyle?.fontFamily).toContain('Wingdings');
             expect(listGlyphs[2].fontStyle?.fontString).toContain('Wingdings');
         } finally {
-            skeleton.dispose();
-            bed.viewModel.dispose();
-            bed.dataModel.dispose();
+            bed.injector.dispose();
         }
     });
 
@@ -5920,7 +5890,7 @@ describe('layout-ruler', () => {
                 },
             },
         });
-        const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+        const skeleton = bed.injector.get(DocumentSkeleton);
         try {
             skeleton.calculate();
             const page = skeleton.getSkeletonData()!.pages[0];
@@ -5948,9 +5918,7 @@ describe('layout-ruler', () => {
                 expect(line.top + line.lineHeight <= drawing.aTop || line.top >= drawing.aTop + drawing.height).toBe(true);
             }
         } finally {
-            skeleton.dispose();
-            bed.viewModel.dispose();
-            bed.dataModel.dispose();
+            bed.injector.dispose();
         }
     });
 
@@ -6017,7 +5985,7 @@ describe('layout-ruler', () => {
                     },
                 },
             });
-            const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+            const skeleton = bed.injector.get(DocumentSkeleton);
             try {
                 if (mode === 'sync') {
                     skeleton.calculate();
@@ -6073,9 +6041,7 @@ describe('layout-ruler', () => {
                     overlappingLines,
                 };
             } finally {
-                skeleton.dispose();
-                bed.viewModel.dispose();
-                bed.dataModel.dispose();
+                bed.injector.dispose();
             }
         };
 
@@ -6181,7 +6147,7 @@ describe('layout-ruler', () => {
                     },
                 },
             });
-            const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+            const skeleton = bed.injector.get(DocumentSkeleton);
             try {
                 if (mode === 'sync') {
                     skeleton.calculate();
@@ -6256,9 +6222,7 @@ describe('layout-ruler', () => {
                     overlappingLines,
                 };
             } finally {
-                skeleton.dispose();
-                bed.viewModel.dispose();
-                bed.dataModel.dispose();
+                bed.injector.dispose();
             }
         };
 
@@ -6440,7 +6404,7 @@ describe('layout-ruler', () => {
                     },
                 },
             });
-            const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+            const skeleton = bed.injector.get(DocumentSkeleton);
             try {
                 if (mode === 'sync') {
                     skeleton.calculate();
@@ -6507,9 +6471,7 @@ describe('layout-ruler', () => {
                     overlappingLines,
                 };
             } finally {
-                skeleton.dispose();
-                bed.viewModel.dispose();
-                bed.dataModel.dispose();
+                bed.injector.dispose();
             }
         };
 
@@ -6565,7 +6527,7 @@ describe('layout-ruler', () => {
                 },
             },
         });
-        const emptyPageSkeleton = DocumentSkeleton.create(emptyPageBed.viewModel, emptyPageBed.ctx.docsConfig.localeService);
+        const emptyPageSkeleton = emptyPageBed.injector.get(DocumentSkeleton);
         try {
             emptyPageSkeleton.calculate();
             const pages = emptyPageSkeleton.getSkeletonData()!.pages;
@@ -6578,9 +6540,7 @@ describe('layout-ruler', () => {
             expect(firstPageText).toContain('start');
             expect(pages[0].skeDrawings.has('tall-float')).toBe(true);
         } finally {
-            emptyPageSkeleton.dispose();
-            emptyPageBed.viewModel.dispose();
-            emptyPageBed.dataModel.dispose();
+            emptyPageBed.injector.dispose();
         }
     });
 
@@ -6645,7 +6605,7 @@ describe('layout-ruler', () => {
                     },
                 },
             });
-            const skeleton = DocumentSkeleton.create(bed.viewModel, bed.ctx.docsConfig.localeService);
+            const skeleton = bed.injector.get(DocumentSkeleton);
             try {
                 skeleton.calculate();
                 const page = skeleton.getSkeletonData()!.pages[0];
@@ -6671,9 +6631,7 @@ describe('layout-ruler', () => {
                 }
                 return { lineTops: col1Lines.map((line) => line.top), drawingTop: drawing.aTop, exclusion };
             } finally {
-                skeleton.dispose();
-                bed.viewModel.dispose();
-                bed.dataModel.dispose();
+                bed.injector.dispose();
             }
         };
 
