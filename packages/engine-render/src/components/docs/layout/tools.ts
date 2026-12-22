@@ -2208,12 +2208,10 @@ export interface ILayoutContext {
         floatObject: IFloatObject;
         skeDrawing?: IDocumentSkeletonDrawing;
         detached?: boolean;
-        locked?: boolean;
     }>;
-    floatObjectMigrationHistory?: Map<string, {
-        count: number;
-        visitedPages: Set<number>;
-    }>;
+    // Floats whose prepositioned obstacle on a page pushed their own anchor off that page
+    // (PTLS7 NotReached -> FirstNotAllowedObstacle): keyed by `${segmentId}\0${pageNumber}`.
+    notAllowedFloatObstacles?: Map<string, Set<string>>;
     paragraphConfigCache: Map<string, Map<number, IParagraphConfig>>;
     paragraphConfigCheckpoint?: Map<string, Map<number, IParagraphConfig | undefined>>;
     glyphStylePool?: ISectionBreakConfig['glyphStylePool'];
@@ -2473,6 +2471,36 @@ export function prepareSectionBreakConfig(ctx: ILayoutContext, nodeIndex: number
 export function resetContext(ctx: ILayoutContext) {
     ctx.isDirty = false;
     ctx.skeleton.drawingAnchor?.clear();
+}
+
+function getNotAllowedFloatPageKey(segmentId: string, pageNumber: number): string {
+    return `${segmentId}\0${pageNumber}`;
+}
+
+export function markFloatNotAllowedOnPage(
+    ctx: Pick<ILayoutContext, 'notAllowedFloatObstacles'>,
+    segmentId: string,
+    pageNumber: number,
+    floatId: string
+): void {
+    ctx.notAllowedFloatObstacles ??= new Map();
+    const key = getNotAllowedFloatPageKey(segmentId, pageNumber);
+    let blocked = ctx.notAllowedFloatObstacles.get(key);
+    if (blocked == null) {
+        blocked = new Set();
+        ctx.notAllowedFloatObstacles.set(key, blocked);
+    }
+    blocked.add(floatId);
+}
+
+export function isFloatNotAllowedOnPage(
+    ctx: Pick<ILayoutContext, 'notAllowedFloatObstacles'>,
+    segmentId: string,
+    pageNumber: number,
+    floatId: string
+): boolean {
+    const blocked = ctx.notAllowedFloatObstacles?.get(getNotAllowedFloatPageKey(segmentId, pageNumber));
+    return blocked?.has(floatId) === true;
 }
 
 export function markDetachedFloatObjects(

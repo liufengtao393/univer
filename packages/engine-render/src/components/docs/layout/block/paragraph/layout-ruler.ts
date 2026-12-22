@@ -106,7 +106,9 @@ import {
     getPositionVertical,
     isBlankColumn,
     isColumnFull,
+    isFloatNotAllowedOnPage,
     lineIterator,
+    markFloatNotAllowedOnPage,
     reachesNextDocumentGridLine,
     resolveParagraphCharacterIndents,
 } from '../../tools';
@@ -915,6 +917,37 @@ function _appendFittingGlyphs(
         }
     }
     const lineGlyphs = currentLine ? __getGlyphGroupByLine(currentLine) : [];
+    if (
+        currentLine?.parent
+        && _hasPageContentForFloatBreak(lastPage, currentLine)
+        && _hasNotAllowedFloatInGlyphs(ctx, lastPage, glyphGroup, paragraphConfig)
+    ) {
+        const column = currentLine.parent;
+        column.lines.pop();
+        for (const glyph of lineGlyphs) {
+            if (glyph.streamType !== DataStreamTreeTokenType.CUSTOM_BLOCK || glyph.drawingId == null) {
+                continue;
+            }
+            const drawing = paragraphConfig.paragraphNonInlineSkeDrawings?.get(glyph.drawingId);
+            if (drawing == null || drawing.drawingOrigin.layoutType === PositionedObjectLayoutType.INLINE) {
+                continue;
+            }
+            if (ctx.floatObjectsCache.get(drawing.drawingId)?.page !== lastPage) {
+                lastPage.skeDrawings.delete(drawing.drawingId);
+            }
+        }
+        _pageOperator(
+            ctx,
+            [...lineGlyphs, ...glyphGroup],
+            pages,
+            sectionBreakConfig,
+            paragraphConfig,
+            currentLine.paragraphStart,
+            breakPointType,
+            defaultSpanMetrics
+        );
+        return;
+    }
     if (currentLine?.parent &&
         isTraditionalDocumentCompatibility(paragraphConfig.documentCompatibilityPolicy) &&
         __isPositionedCustomBlockOnlyLine(lineGlyphs, paragraphConfig.paragraphNonInlineSkeDrawings) &&
@@ -2107,16 +2140,76 @@ function _getOrCreateLineColumn(
     return columnInfo;
 }
 
-function _isFloatLockedOnLivePage(
-    cached: ReturnType<ILayoutContext['floatObjectsCache']['get']>,
-    segmentId: string,
-    floatObject: Pick<IFloatObject, 'id' | 'type'>
+function _hasPageContentForFloatBreak(
+    page: IDocumentSkeletonPage,
+    excludedLine?: IDocumentSkeletonLine
 ): boolean {
-    if (cached == null || cached.page.segmentId !== segmentId || cached.detached === true) {
+    return page.skeTables.size > 0
+        || page.sections.some((section) =>
+            section.columns.some((column) =>
+                excludedLine == null
+                    ? column.lines.length > 0
+                    : column.lines.some((line) => line !== excludedLine)
+            )
+        );
+}
+
+function _hasNotAllowedFloatInGlyphs(
+    ctx: ILayoutContext,
+    page: IDocumentSkeletonPage,
+    glyphGroup: IDocumentSkeletonGlyph[],
+    paragraphConfig: IParagraphConfig
+): boolean {
+    const drawings = paragraphConfig.paragraphNonInlineSkeDrawings;
+    if (drawings == null || drawings.size === 0 || ctx.notAllowedFloatObstacles == null || ctx.notAllowedFloatObstacles.size === 0) {
         return false;
     }
-    const isAtLimit = cached.locked === true || cached.count >= FLOAT_OBJECT_RELAYOUT_LIMIT;
-    if (!isAtLimit) {
+    for (const glyph of glyphGroup) {
+        if (glyph.streamType !== DataStreamTreeTokenType.CUSTOM_BLOCK || glyph.drawingId == null) {
+            continue;
+        }
+        const drawing = drawings.get(glyph.drawingId);
+        if (drawing == null) {
+            continue;
+        }
+        const layoutType = drawing.drawingOrigin.layoutType;
+        if (layoutType === PositionedObjectLayoutType.INLINE || layoutType === PositionedObjectLayoutType.WRAP_NONE) {
+            continue;
+        }
+        if (isFloatNotAllowedOnPage(ctx, page.segmentId, page.pageNumber, drawing.drawingId)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function _hasNotAllowedFloatTableForLine(
+    ctx: ILayoutContext,
+    page: IDocumentSkeletonPage,
+    paragraphConfig: IParagraphConfig
+): boolean {
+    const tables = paragraphConfig.skeTablesInParagraph;
+    if (tables == null || tables.length === 0 || ctx.notAllowedFloatObstacles == null || ctx.notAllowedFloatObstacles.size === 0) {
+        return false;
+    }
+    const pendingTable = tables.find((item) => !item.hasPositioned);
+    if (pendingTable == null || pendingTable.table.tableSource.textWrap !== TableTextWrapType.WRAP) {
+        return false;
+    }
+    return isFloatNotAllowedOnPage(ctx, page.segmentId, page.pageNumber, pendingTable.tableId);
+}
+
+function _isSamePageFloatAtRelayoutLimit(
+    cached: ReturnType<ILayoutContext['floatObjectsCache']['get']>,
+    page: IDocumentSkeletonPage,
+    floatObject: Pick<IFloatObject, 'id' | 'type'>
+): boolean {
+    if (
+        cached == null
+        || cached.page !== page
+        || cached.detached === true
+        || cached.count < FLOAT_OBJECT_RELAYOUT_LIMIT
+    ) {
         return false;
     }
     if (floatObject.type === FloatObjectType.TABLE) {
@@ -2131,26 +2224,6 @@ function _isFloatLockedOnLivePage(
         return false;
     }
     return cached.page.skeDrawings.has(floatObject.id);
-}
-
-function _getOrCreateFloatMigrationHistory(
-    ctx: ILayoutContext,
-    floatId: string,
-    cached: NonNullable<ReturnType<ILayoutContext['floatObjectsCache']['get']>>
-) {
-    ctx.floatObjectMigrationHistory ??= new Map();
-    let history = ctx.floatObjectMigrationHistory.get(floatId);
-    if (history == null) {
-        history = {
-            count: cached.count,
-            visitedPages: new Set([cached.page.pageNumber]),
-        };
-        ctx.floatObjectMigrationHistory.set(floatId, history);
-    } else {
-        history.count = Math.max(history.count, cached.count);
-        history.visitedPages.add(cached.page.pageNumber);
-    }
-    return history;
 }
 
 function _clearOverflowedParagraphDrawings(
@@ -2169,17 +2242,11 @@ function _clearOverflowedParagraphDrawings(
         return;
     }
     for (const drawing of paragraphNonInlineSkeDrawings.values()) {
-        const cached = ctx.floatObjectsCache.get(drawing.drawingId);
-        if (
-            cached?.page === abandonedPage
-            && _isFloatLockedOnLivePage(cached, abandonedPage.segmentId, { id: drawing.drawingId, type: FloatObjectType.IMAGE })
-        ) {
-            continue;
-        }
         if (abandonedPage.skeDrawings.has(drawing.drawingId)) {
             abandonedPage.skeDrawings.delete(drawing.drawingId);
         }
 
+        const cached = ctx.floatObjectsCache.get(drawing.drawingId);
         if (cached?.page === abandonedPage) {
             ctx.floatObjectsCache.delete(drawing.drawingId);
         }
@@ -2331,6 +2398,20 @@ function _lineOperator(
     const preLine = getLastLineByColumn(column);
 
     if (_reflowCompletedWhitespaceLine(ctx, glyphGroup, pages, sectionBreakConfig, paragraphConfig, isParagraphFirstShapedText, breakPointType, defaultSpanMetrics, column)) {
+        return;
+    }
+
+    // PTLS7 FsFObstacleAllowedCore (*pfmtrkstop = 0xa): when an earlier pass proved a
+    // float cannot coexist with its own anchor on this page, move the anchor line and
+    // float together to the next page unless this page is still empty (fFirstOnPage).
+    if (
+        _hasPageContentForFloatBreak(lastPage)
+        && (
+            _hasNotAllowedFloatInGlyphs(ctx, lastPage, glyphGroup, paragraphConfig)
+            || _hasNotAllowedFloatTableForLine(ctx, lastPage, paragraphConfig)
+        )
+    ) {
+        _pageOperator(ctx, glyphGroup, pages, sectionBreakConfig, paragraphConfig, isParagraphFirstShapedText, breakPointType, defaultSpanMetrics);
         return;
     }
 
@@ -2734,12 +2815,12 @@ function __updateAndPositionDrawings(
         });
 
     const page = column.parent?.parent;
-    const lockedCommittedIds = new Set<string>();
+    const retainedSamePageIds = new Set<string>();
     if (!skipRelayoutCheck && page != null) {
         for (const floatObject of floatObjects) {
             const cached = ctx.floatObjectsCache.get(floatObject.id);
-            if (_isFloatLockedOnLivePage(cached, page.segmentId, floatObject)) {
-                lockedCommittedIds.add(floatObject.id);
+            if (_isSamePageFloatAtRelayoutLimit(cached, page, floatObject)) {
+                retainedSamePageIds.add(floatObject.id);
             }
         }
     }
@@ -2748,10 +2829,10 @@ function __updateAndPositionDrawings(
         _reLayoutCheck(ctx, floatObjects, column, paragraphIndex);
     }
 
-    // Keep committed drawing geometry when relayout limit or cycle lock kept
-    // the float on a live page so finalized text lines and published drawing bounds stay consistent.
-    if (lockedCommittedIds.size > 0) {
-        for (const drawingId of lockedCommittedIds) {
+    // Keep committed same-page drawing geometry when relayout limit stops further
+    // repositioning on that same page so wrapped lines and drawing bounds stay aligned.
+    if (retainedSamePageIds.size > 0) {
+        for (const drawingId of retainedSamePageIds) {
             drawings.delete(drawingId);
         }
     }
@@ -3325,6 +3406,54 @@ function _isFloatTouchingLineWithoutOverlap(
     return false;
 }
 
+function _isZeroHeightAnchorOnlyLine(line: IDocumentSkeletonLine): boolean {
+    if (line.lineHeight > 0) {
+        return false;
+    }
+    if (!Array.isArray(line.divides)) {
+        return true;
+    }
+    return !__hasFlowGlyph(__getGlyphGroupByLine(line));
+}
+
+function _findRollbackParagraphOnAbandonedFloatPage(
+    oldPage: IDocumentSkeletonPage,
+    cachedFloat: IFloatObject,
+    anchorParagraphIndex: number
+): number {
+    const bounds = getFloatObjectWrapBounds(cachedFloat);
+    let passedFloatColumn = false;
+    let lastParagraphOnOldPage: number | undefined;
+
+    for (const section of oldPage.sections) {
+        const sectionTop = section.top ?? 0;
+        for (const column of section.columns) {
+            const columnRight = column.left + column.width;
+            const overlapsColumnHorizontally = bounds.left <= columnRight && bounds.right >= column.left;
+            if (overlapsColumnHorizontally) {
+                passedFloatColumn = true;
+            }
+            for (const line of column.lines) {
+                lastParagraphOnOldPage = line.paragraphIndex;
+                const lineTop = sectionTop + line.top;
+                const lineBottom = lineTop + line.lineHeight;
+                if (
+                    (overlapsColumnHorizontally && lineBottom >= bounds.top)
+                    || (passedFloatColumn && !overlapsColumnHorizontally)
+                ) {
+                    return Math.min(anchorParagraphIndex, line.paragraphIndex);
+                }
+            }
+        }
+    }
+
+    if (lastParagraphOnOldPage != null) {
+        return Math.min(anchorParagraphIndex, lastParagraphOnOldPage);
+    }
+
+    return anchorParagraphIndex;
+}
+
 function _reLayoutCheck(
     ctx: ILayoutContext,
     floatObjects: IFloatObject[],
@@ -3345,68 +3474,57 @@ function _reLayoutCheck(
     }
 
     let needBreakLineIterator = false;
-    const returnedToVisitedPages = new Set<string>();
+    let abandonedEarlierPage = false;
 
-    // Handle situations where an image anchor paragraph is squeezed to the next page.
+    // Handle situations where an image anchor is squeezed to a later page (PTLS7 NotReached)
+    // or returns to an earlier page after preceding content shrinks.
     for (const floatObject of flowAffectingFloatObjects) {
         const floatObjectCache = ctx.floatObjectsCache.get(floatObject.id);
         if (floatObjectCache == null || floatObjectCache.page.segmentId !== page.segmentId) {
             continue;
         }
-        if (_isFloatLockedOnLivePage(floatObjectCache, page.segmentId, floatObject)) {
-            continue;
-        }
         if (floatObjectCache.page.pageNumber !== page.pageNumber) {
-            const history = _getOrCreateFloatMigrationHistory(ctx, floatObject.id, floatObjectCache);
-            if (history.visitedPages.has(page.pageNumber)) {
-                returnedToVisitedPages.add(floatObject.id);
-            }
-            history.visitedPages.add(page.pageNumber);
-
-            floatObjectCache.page.skeDrawings.delete(floatObject.id);
-            if (floatObject.type === FloatObjectType.TABLE && floatObjectCache.page.skeTables != null) {
-                for (const tableId of floatObjectCache.page.skeTables.keys()) {
+            const oldPage = floatObjectCache.page;
+            oldPage.skeDrawings.delete(floatObject.id);
+            if (floatObject.type === FloatObjectType.TABLE && oldPage.skeTables != null) {
+                for (const tableId of oldPage.skeTables.keys()) {
                     if (tableId === floatObject.id || tableId.startsWith(`${floatObject.id}#`)) {
-                        floatObjectCache.page.skeTables.delete(tableId);
+                        oldPage.skeTables.delete(tableId);
                     }
                 }
             }
             ctx.floatObjectsCache.delete(floatObject.id);
 
-            if (floatObjectCache.detached !== true) {
-                lineIterator([floatObjectCache.page], (line) => {
-                    const { lineHeight } = line;
-                    const column = line.parent;
-
-                    if (needBreakLineIterator || column == null) {
-                        return;
-                    }
-
-                    const { width: columnWidth, left: columnLeft } = column;
-                    const top = (column.parent?.top ?? 0) + line.top;
-                    if (_isFloatTouchingLineWithoutOverlap(floatObjectCache.floatObject, lineHeight, top)) {
-                        return;
-                    }
-                    const collision = collisionDetection(floatObjectCache.floatObject, lineHeight, top, columnLeft, columnWidth);
-                    if (collision) {
-                        // No need to loop next line.
-                        needBreakLineIterator = true;
-                        ctx.isDirty = true;
-                        ctx.layoutStartPointer[floatObjectCache.page.segmentId] = Math.min(line.paragraphIndex, ctx.layoutStartPointer[floatObjectCache.page.segmentId] ?? Number.POSITIVE_INFINITY);
-                        ctx.paragraphsOpenNewPage.add(paragraphIndex);
-                    }
-                });
+            if (page.pageNumber > oldPage.pageNumber && floatObjectCache.detached !== true) {
+                // Prepositioning this float on oldPage pushed its own anchor past oldPage.
+                // Revoke the obstacle from oldPage, disallow it on oldPage, and re-lay out
+                // oldPage cleanly so the anchor and float move together to the next page.
+                markFloatNotAllowedOnPage(ctx, page.segmentId, oldPage.pageNumber, floatObject.id);
+                const rollbackParagraph = _findRollbackParagraphOnAbandonedFloatPage(
+                    oldPage,
+                    floatObjectCache.floatObject,
+                    paragraphIndex
+                );
+                ctx.isDirty = true;
+                ctx.layoutStartPointer[oldPage.segmentId] = Math.min(
+                    rollbackParagraph,
+                    ctx.layoutStartPointer[oldPage.segmentId] ?? Number.POSITIVE_INFINITY
+                );
+                abandonedEarlierPage = true;
             }
         }
     }
 
-    needBreakLineIterator = false;
+    // Do not cache collisions against the stale continuation page that is about to roll back.
+    if (abandonedEarlierPage) {
+        return;
+    }
 
     lineIterator([page], (line) => {
         const { lineHeight } = line;
         const lineColumn = line.parent;
 
-        if (needBreakLineIterator || lineColumn == null) {
+        if (needBreakLineIterator || lineColumn == null || _isZeroHeightAnchorOnlyLine(line)) {
             return;
         }
 
@@ -3414,16 +3532,15 @@ function _reLayoutCheck(
         const top = (lineColumn.parent?.top ?? 0) + line.top;
 
         for (const floatObject of flowAffectingFloatObjects.values()) {
+            if (isFloatNotAllowedOnPage(ctx, page.segmentId, page.pageNumber, floatObject.id)) {
+                continue;
+            }
             let targetObject = floatObject;
 
             if (ctx.floatObjectsCache.has(floatObject.id)) {
                 const drawingCache = ctx.floatObjectsCache.get(floatObject.id);
 
                 if (drawingCache?.page.segmentId !== page.segmentId) {
-                    continue;
-                }
-
-                if (_isFloatLockedOnLivePage(drawingCache, page.segmentId, floatObject)) {
                     continue;
                 }
 
@@ -3452,10 +3569,9 @@ function _reLayoutCheck(
                 ctx.layoutStartPointer[page.segmentId] = Math.min(line.paragraphIndex, ctx.layoutStartPointer[page.segmentId] ?? Number.POSITIVE_INFINITY);
 
                 let drawingCache = ctx.floatObjectsCache.get(floatObject.id);
-                const history = ctx.floatObjectMigrationHistory?.get(floatObject.id);
                 if (drawingCache == null) {
                     drawingCache = {
-                        count: history?.count ?? 0,
+                        count: 0,
                         floatObject,
                         page,
                     };
@@ -3463,17 +3579,10 @@ function _reLayoutCheck(
                     ctx.floatObjectsCache.set(floatObject.id, drawingCache);
                 }
 
-                drawingCache.count = Math.max(drawingCache.count, history?.count ?? 0) + 1;
+                drawingCache.count += 1;
                 drawingCache.floatObject = floatObject;
                 drawingCache.page = page;
                 drawingCache.detached = false;
-                if (returnedToVisitedPages.has(floatObject.id)) {
-                    drawingCache.locked = true;
-                }
-                if (history != null) {
-                    history.count = drawingCache.count;
-                    history.visitedPages.add(page.pageNumber);
-                }
             }
         }
     });

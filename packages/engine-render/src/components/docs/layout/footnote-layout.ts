@@ -149,6 +149,7 @@ export function layoutNoteSegment(
         layoutStartPointer: { [reference.noteId]: null },
         isDirty: false,
         floatObjectsCache: new Map(),
+        notAllowedFloatObstacles: undefined,
         paragraphConfigCache: new Map(),
         paragraphConfigCheckpoint: undefined,
         sectionBreakConfigCache: new Map(),

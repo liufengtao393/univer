@@ -1471,7 +1471,7 @@ interface IIncrementalParagraphCheckpoint {
     layoutStartPointer: ILayoutContext['layoutStartPointer'];
     isDirty: boolean;
     floatObjectsCache: ILayoutContext['floatObjectsCache'];
-    floatObjectMigrationHistory?: ILayoutContext['floatObjectMigrationHistory'];
+    notAllowedFloatObstacles?: ILayoutContext['notAllowedFloatObstacles'];
     paragraphConfigChanges: NonNullable<ILayoutContext['paragraphConfigCheckpoint']>;
     sectionBreakConfigCache: ILayoutContext['sectionBreakConfigCache'];
     paragraphsOpenNewPage: ILayoutContext['paragraphsOpenNewPage'];
@@ -7677,13 +7677,10 @@ export class DocumentSkeleton extends Skeleton {
             floatObjectsCache: new Map(
                 [...ctx.floatObjectsCache].map(([key, value]) => [key, { ...value }])
             ),
-            floatObjectMigrationHistory: ctx.floatObjectMigrationHistory == null
+            notAllowedFloatObstacles: ctx.notAllowedFloatObstacles == null
                 ? undefined
                 : new Map(
-                    [...ctx.floatObjectMigrationHistory].map(([key, value]) => [
-                        key,
-                        { count: value.count, visitedPages: new Set(value.visitedPages) },
-                    ])
+                    [...ctx.notAllowedFloatObstacles].map(([key, value]) => [key, new Set(value)])
                 ),
             // Only entries written by the provisional paragraph or its table
             // need restoring. Keep prior configs for pagination rewinds.
@@ -7722,11 +7719,14 @@ export class DocumentSkeleton extends Skeleton {
         Object.assign(ctx.layoutStartPointer, checkpoint.layoutStartPointer);
         ctx.isDirty = checkpoint.isDirty;
         replaceMap(ctx.floatObjectsCache, checkpoint.floatObjectsCache);
-        if (checkpoint.floatObjectMigrationHistory == null) {
-            ctx.floatObjectMigrationHistory = undefined;
+        if (checkpoint.notAllowedFloatObstacles == null) {
+            ctx.notAllowedFloatObstacles = undefined;
         } else {
-            ctx.floatObjectMigrationHistory ??= new Map();
-            replaceMap(ctx.floatObjectMigrationHistory, checkpoint.floatObjectMigrationHistory);
+            ctx.notAllowedFloatObstacles ??= new Map();
+            replaceMap(
+                ctx.notAllowedFloatObstacles,
+                new Map([...checkpoint.notAllowedFloatObstacles].map(([key, value]) => [key, new Set(value)]))
+            );
         }
         for (const [segmentId, changes] of checkpoint.paragraphConfigChanges) {
             const configs = ctx.paragraphConfigCache.get(segmentId);
