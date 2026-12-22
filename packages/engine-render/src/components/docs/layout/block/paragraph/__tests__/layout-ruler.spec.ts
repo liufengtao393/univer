@@ -59,7 +59,7 @@ import { createSkeletonSection } from '../../../model/section';
 import { FontCache } from '../../../shaping-engine/font-cache';
 import {
     clearFontCreateConfigCache,
-    isFloatNotAllowedOnPage,
+    isFloatNotAllowedInColumn,
     updateBlockIndex,
     updateInlineDrawingCoordsAndBorder,
 } from '../../../tools';
@@ -3091,8 +3091,8 @@ describe('layout-ruler', () => {
 
         expect(ctx.isDirty).toBe(true);
         expect(ctx.floatObjectsCache.has('floating')).toBe(false);
-        expect(isFloatNotAllowedOnPage(ctx, '', 1, 'floating')).toBe(true);
-        expect(isFloatNotAllowedOnPage(ctx, '', 2, 'floating')).toBe(false);
+        expect(isFloatNotAllowedInColumn(ctx, '', { pageNumber: 1, sectionIndex: 0, columnIndex: 0 }, 'floating')).toBe(true);
+        expect(isFloatNotAllowedInColumn(ctx, '', { pageNumber: 2, sectionIndex: 0, columnIndex: 0 }, 'floating')).toBe(false);
         expect(ctx.paragraphsOpenNewPage.has(9)).toBe(false);
     });
 
@@ -6171,15 +6171,15 @@ describe('layout-ruler', () => {
                 const text = allGlyphs.map((glyph) => glyph.content).join('');
                 const wordCount = (text.match(/word /g) ?? []).length;
                 const markerCount = allGlyphs.filter((glyph) => glyph.streamType === DataStreamTreeTokenType.CUSTOM_BLOCK).length;
-                const anchorPages = allLines.flatMap(({ page, line }) =>
+                const anchorPages = allLines.flatMap(({ page, column, line }) =>
                     line.divides.flatMap((divide) =>
                         divide.glyphGroup
                             .filter((glyph) => glyph.streamType === DataStreamTreeTokenType.CUSTOM_BLOCK && glyph.drawingId != null)
-                            .map((glyph) => `${glyph.drawingId}@p${page.pageNumber}`)
+                            .map((glyph) => `${glyph.drawingId}@p${page.pageNumber}@x${column.left}`)
                     )
                 );
                 const drawings = pages.flatMap((page) => [...page.skeDrawings.values()].map((drawing) => ({ page, drawing })));
-                const drawingPages = drawings.map(({ page, drawing }) => `${drawing.drawingId}@p${page.pageNumber}`);
+                const drawingPages = drawings.map(({ page, drawing }) => `${drawing.drawingId}@p${page.pageNumber}@x${drawing.aLeft}`);
                 const lastPage = pages[pages.length - 1];
                 const lastPageText = lastPage.sections
                     .flatMap((section) => section.columns.flatMap((column) => column.lines))
@@ -6429,16 +6429,16 @@ describe('layout-ruler', () => {
                     .map((glyph) => glyph.content)
                     .join('');
                 const anchorPages = allLines
-                    .flatMap(({ page, line }) =>
+                    .flatMap(({ page, column, line }) =>
                         line.divides.flatMap((divide) =>
                             divide.glyphGroup
                                 .filter((glyph) => glyph.streamType === DataStreamTreeTokenType.CUSTOM_BLOCK && glyph.drawingId != null)
-                                .map((glyph) => `${glyph.drawingId}@p${page.pageNumber}`)
+                                .map((glyph) => `${glyph.drawingId}@p${page.pageNumber}@x${column.left}`)
                         )
                     )
                     .sort();
                 const drawingPages = pages
-                    .flatMap((page) => [...page.skeDrawings.values()].map((drawing) => `${drawing.drawingId}@p${page.pageNumber}`))
+                    .flatMap((page) => [...page.skeDrawings.values()].map((drawing) => `${drawing.drawingId}@p${page.pageNumber}@x${drawing.aLeft}`))
                     .sort();
                 let overlappingLines = 0;
                 for (const { page, section, column, line } of allLines) {
@@ -6541,6 +6541,289 @@ describe('layout-ruler', () => {
             expect(pages[0].skeDrawings.has('tall-float')).toBe(true);
         } finally {
             emptyPageBed.injector.dispose();
+        }
+    });
+
+    it('keeps COLUMN zero-offset floats in the same column as their anchors across multi-paragraph same-page column breaks', () => {
+        const runMultiFloatMatrixCase = (
+            pageHeight: number,
+            wordsPerParagraph: readonly number[],
+            drawingHeight: number,
+            mode: 'sync' | 'incremental'
+        ) => {
+            const chunks: string[] = [];
+            const paragraphs: Array<{
+                startIndex: number;
+                paragraphId: string;
+                paragraphStyle: {
+                    lineSpacing: number;
+                    spacingRule: SpacingRule;
+                    snapToGrid: BooleanNumber;
+                };
+            }> = [];
+            const customBlocks: Array<{ startIndex: number; blockId: string }> = [];
+            const drawingEntries = wordsPerParagraph.map((_, i) => {
+                const blockId = `float-${i + 1}`;
+                return [blockId, {
+                    drawingId: blockId,
+                    layoutType: PositionedObjectLayoutType.WRAP_TOP_AND_BOTTOM,
+                    behindDoc: BooleanNumber.FALSE,
+                    distL: 0,
+                    distR: 0,
+                    distT: 0,
+                    distB: 0,
+                    docTransform: {
+                        size: { width: 180, height: drawingHeight },
+                        positionH: { relativeFrom: ObjectRelativeFromH.COLUMN, posOffset: 0 },
+                        positionV: { relativeFrom: ObjectRelativeFromV.PARAGRAPH, posOffset: 0 },
+                        angle: 0,
+                    },
+                }] as const;
+            });
+            const drawings = Object.fromEntries(drawingEntries);
+            let offset = 0;
+
+            for (let i = 0; i < wordsPerParagraph.length; i++) {
+                const words = 'word '.repeat(wordsPerParagraph[i]);
+                const blockId = `float-${i + 1}`;
+                const paraText = `${words}${DataStreamTreeTokenType.CUSTOM_BLOCK}`;
+                customBlocks.push({ startIndex: offset + words.length, blockId });
+                paragraphs.push({
+                    startIndex: offset + paraText.length,
+                    paragraphId: `p${i}`,
+                    paragraphStyle: {
+                        lineSpacing: 20,
+                        spacingRule: SpacingRule.EXACT,
+                        snapToGrid: BooleanNumber.FALSE,
+                    },
+                });
+                chunks.push(paraText);
+                offset += paraText.length + 1;
+            }
+
+            const content = chunks.join('\r');
+            const bed = createParagraphLayoutTestBed(content, {
+                documentStyle: {
+                    documentFlavor: DocumentFlavor.TRADITIONAL,
+                    pageSize: { width: 420, height: pageHeight },
+                    marginLeft: 0,
+                    marginRight: 0,
+                    marginTop: 0,
+                    marginBottom: 0,
+                },
+                body: {
+                    paragraphs,
+                    sectionBreaks: [{
+                        sectionId: 'two-col-multi-float',
+                        startIndex: content.length + 1,
+                        columnProperties: [
+                            { width: 200, paddingEnd: 20 },
+                            { width: 200, paddingEnd: 0 },
+                        ],
+                    }],
+                    customBlocks,
+                },
+                drawings,
+            });
+            const skeleton = bed.injector.get(DocumentSkeleton);
+            try {
+                if (mode === 'sync') {
+                    skeleton.calculate();
+                } else {
+                    const generation = skeleton.startIncrementalLayout();
+                    let progress = skeleton.stepIncrementalLayout(generation, 0);
+                    for (let step = 0; step < 4_000 && !progress.complete && !progress.cancelled; step++) {
+                        progress = skeleton.stepIncrementalLayout(generation, 0);
+                    }
+                    expect(progress).toMatchObject({ complete: true, cancelled: false });
+                }
+                const pages = skeleton.getSkeletonData()!.pages;
+                const allLines = pages.flatMap((page) =>
+                    page.sections.flatMap((section) =>
+                        section.columns.flatMap((column) =>
+                            column.lines.map((line) => ({ page, section, column, line }))
+                        )
+                    )
+                );
+                const text = allLines
+                    .flatMap(({ line }) => line.divides.flatMap((divide) => divide.glyphGroup))
+                    .map((glyph) => glyph.content)
+                    .join('');
+                const anchorLocations = allLines
+                    .flatMap(({ page, column, line }) =>
+                        line.divides.flatMap((divide) =>
+                            divide.glyphGroup
+                                .filter((glyph) => glyph.streamType === DataStreamTreeTokenType.CUSTOM_BLOCK && glyph.drawingId != null)
+                                .map((glyph) => `${glyph.drawingId}@p${page.pageNumber}@x${column.left}`)
+                        )
+                    )
+                    .sort();
+                const drawingLocations = pages
+                    .flatMap((page) => [...page.skeDrawings.values()].map((drawing) => `${drawing.drawingId}@p${page.pageNumber}@x${drawing.aLeft}`))
+                    .sort();
+                const lastPage = pages[pages.length - 1];
+                const lastPageText = lastPage.sections
+                    .flatMap((section) => section.columns.flatMap((column) => column.lines))
+                    .flatMap((line) => line.divides.flatMap((divide) => divide.glyphGroup))
+                    .map((glyph) => glyph.content)
+                    .join('');
+                const blankTrailingPage = (lastPageText.match(/word /g) ?? []).length === 0 && lastPage.skeDrawings.size === 0;
+                let overlappingLines = 0;
+                for (const { page, section, column, line } of allLines) {
+                    const hasVisibleText = line.divides.some((divide) =>
+                        divide.glyphGroup.some((glyph) => glyph.content.trim().length > 0 && glyph.content !== DataStreamTreeTokenType.CUSTOM_BLOCK)
+                    );
+                    if (!hasVisibleText) {
+                        continue;
+                    }
+                    const lineTop = section.top + line.top;
+                    const lineBottom = lineTop + line.lineHeight;
+                    const colLeft = column.left;
+                    const colRight = colLeft + column.width;
+                    for (const drawing of page.skeDrawings.values()) {
+                        if (
+                            drawing.aLeft < colRight
+                            && drawing.aLeft + drawing.width > colLeft
+                            && drawing.aTop < lineBottom
+                            && drawing.aTop + drawing.height > lineTop
+                        ) {
+                            overlappingLines++;
+                        }
+                    }
+                }
+                return {
+                    pages: pages.length,
+                    wordCount: (text.match(/word /g) ?? []).length,
+                    anchorLocations,
+                    drawingLocations,
+                    blankTrailingPage,
+                    overlappingLines,
+                };
+            } finally {
+                bed.injector.dispose();
+            }
+        };
+
+        const cases: Array<[number, number[], number]> = [
+            [100, [4, 4, 4, 4], 40],
+            [100, [4, 4, 4, 4], 41],
+            [120, [4, 4, 4, 4], 60],
+            [140, [4, 4, 4], 60],
+            [200, [4], 40],
+            [200, [4, 4], 40],
+            [200, [4, 4, 4], 40],
+            [200, [4, 4, 4, 4], 40],
+            [100, [54, 54, 54, 54], 40],
+            [400, [29, 29, 29], 40],
+            [400, [29, 29, 29, 29], 40],
+            [400, [4, 4, 4], 200],
+            [400, [4, 4, 4, 4], 200],
+            [600, [54, 54, 54], 40],
+            [600, [54, 54, 54, 54], 40],
+            [800, [79, 79, 79], 40],
+            [800, [79, 79, 79, 79], 40],
+        ];
+
+        const failures: string[] = [];
+        for (const [pageHeight, wordsPerParagraph, drawingHeight] of cases) {
+            const expectedWords = wordsPerParagraph.reduce((sum, count) => sum + count, 0);
+            const syncResult = runMultiFloatMatrixCase(pageHeight, wordsPerParagraph, drawingHeight, 'sync');
+            const incResult = runMultiFloatMatrixCase(pageHeight, wordsPerParagraph, drawingHeight, 'incremental');
+            for (const [mode, result] of [['sync', syncResult], ['incremental', incResult]] as const) {
+                if (
+                    result.wordCount !== expectedWords
+                    || result.drawingLocations.length !== wordsPerParagraph.length
+                    || result.anchorLocations.join(',') !== result.drawingLocations.join(',')
+                    || result.blankTrailingPage
+                    || result.overlappingLines !== 0
+                ) {
+                    failures.push(`h=${pageHeight} w=${wordsPerParagraph.join('/')} dh=${drawingHeight} ${mode}: ${JSON.stringify(result)}`);
+                }
+            }
+            if (JSON.stringify(incResult) !== JSON.stringify(syncResult)) {
+                failures.push(`h=${pageHeight} w=${wordsPerParagraph.join('/')} dh=${drawingHeight} sync/inc mismatch`);
+            }
+        }
+
+        expect(failures).toEqual([]);
+
+        // Empty second-column fFirstInColumn guard: an oversized float anchored at the start of an
+        // empty second column must place in col1 without leaving col1 blank and spilling to Page 2.
+        const col0Prefix = 'word '.repeat(24);
+        const col1Para = `${DataStreamTreeTokenType.CUSTOM_BLOCK}col1start`;
+        const col1Content = `${col0Prefix}\r${col1Para}`;
+        const col1Bed = createParagraphLayoutTestBed(col1Content, {
+            documentStyle: {
+                documentFlavor: DocumentFlavor.TRADITIONAL,
+                pageSize: { width: 420, height: 100 },
+                marginLeft: 0,
+                marginRight: 0,
+                marginTop: 0,
+                marginBottom: 0,
+            },
+            body: {
+                paragraphs: [
+                    {
+                        startIndex: col0Prefix.length,
+                        paragraphId: 'p0',
+                        paragraphStyle: {
+                            lineSpacing: 20,
+                            spacingRule: SpacingRule.EXACT,
+                            snapToGrid: BooleanNumber.FALSE,
+                        },
+                    },
+                    {
+                        startIndex: col1Content.length,
+                        paragraphId: 'p1',
+                        paragraphStyle: {
+                            lineSpacing: 20,
+                            spacingRule: SpacingRule.EXACT,
+                            snapToGrid: BooleanNumber.FALSE,
+                        },
+                    },
+                ],
+                sectionBreaks: [{
+                    sectionId: 'two-col-empty-col1',
+                    startIndex: col1Content.length + 1,
+                    columnProperties: [
+                        { width: 200, paddingEnd: 20 },
+                        { width: 200, paddingEnd: 0 },
+                    ],
+                }],
+                customBlocks: [{ startIndex: col0Prefix.length + 1, blockId: 'tall-col1-float' }],
+            },
+            drawings: {
+                'tall-col1-float': {
+                    drawingId: 'tall-col1-float',
+                    layoutType: PositionedObjectLayoutType.WRAP_TOP_AND_BOTTOM,
+                    behindDoc: BooleanNumber.FALSE,
+                    distL: 0,
+                    distR: 0,
+                    distT: 0,
+                    distB: 0,
+                    docTransform: {
+                        size: { width: 180, height: 120 },
+                        positionH: { relativeFrom: ObjectRelativeFromH.COLUMN, posOffset: 0 },
+                        positionV: { relativeFrom: ObjectRelativeFromV.PARAGRAPH, posOffset: 0 },
+                        angle: 0,
+                    },
+                },
+            },
+        });
+        const col1Skeleton = col1Bed.injector.get(DocumentSkeleton);
+        try {
+            col1Skeleton.calculate();
+            const pages = col1Skeleton.getSkeletonData()!.pages;
+            const col1Text = pages[0].sections[0].columns[1].lines
+                .flatMap((line) => line.divides.flatMap((divide) => divide.glyphGroup))
+                .map((glyph) => glyph.content)
+                .join('');
+            const drawing = pages[0].skeDrawings.get('tall-col1-float');
+            expect(pages).toHaveLength(1);
+            expect(col1Text).toContain('col1start');
+            expect(drawing?.aLeft).toBe(220);
+        } finally {
+            col1Bed.injector.dispose();
         }
     });
 

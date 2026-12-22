@@ -46,6 +46,7 @@ import type {
 } from '../../../../../basics/i-document-skeleton-cached';
 import type { IParagraphConfig, IParagraphTableCache, ISectionBreakConfig } from '../../../../../basics/interfaces';
 import type {
+    IFloatColumnTrack,
     IFloatObject,
     ILayoutContext,
 } from '../../tools';
@@ -91,10 +92,12 @@ import { createSkeletonPage, getNextSkeletonPageNumber } from '../../model/page'
 import { setColumnFullState } from '../../model/section';
 import { FontCache } from '../../shaping-engine/font-cache';
 import {
+    compareFloatColumnTracks,
     FloatObjectType,
     getCharSpaceApply,
     getCharSpaceConfig,
     getDrawingMLLineBaseline,
+    getFloatColumnTrack,
     getLastLineByColumn,
     getLastNotFullColumnInfo,
     getLastNotFullDivideInfo,
@@ -106,9 +109,9 @@ import {
     getPositionVertical,
     isBlankColumn,
     isColumnFull,
-    isFloatNotAllowedOnPage,
+    isFloatNotAllowedInColumn,
     lineIterator,
-    markFloatNotAllowedOnPage,
+    markFloatNotAllowedInColumn,
     reachesNextDocumentGridLine,
     resolveParagraphCharacterIndents,
 } from '../../tools';
@@ -917,13 +920,20 @@ function _appendFittingGlyphs(
         }
     }
     const lineGlyphs = currentLine ? __getGlyphGroupByLine(currentLine) : [];
+    const currentColumn = currentLine?.parent;
+    const currentColumnTrack = currentColumn ? getFloatColumnTrack(lastPage, currentColumn) : undefined;
     if (
-        currentLine?.parent
-        && _hasPageContentForFloatBreak(lastPage, currentLine)
-        && _hasNotAllowedFloatInGlyphs(ctx, lastPage, glyphGroup, paragraphConfig)
+        currentLine != null
+        && currentColumn != null
+        && currentColumnTrack != null
+        && _hasColumnContentForFloatBreak(lastPage, currentColumn, currentLine)
+        && _hasNotAllowedFloatInGlyphs(ctx, lastPage, currentColumnTrack, glyphGroup, paragraphConfig)
     ) {
-        const column = currentLine.parent;
-        column.lines.pop();
+        currentColumn.lines.pop();
+        if (currentLine.paragraphStart) {
+            paragraphConfig.pDrawingAnchor?.delete(paragraphConfig.paragraphIndex);
+            paragraphConfig.traditionalParagraphColumnAnchorTops?.delete(currentColumn);
+        }
         for (const glyph of lineGlyphs) {
             if (glyph.streamType !== DataStreamTreeTokenType.CUSTOM_BLOCK || glyph.drawingId == null) {
                 continue;
@@ -932,11 +942,14 @@ function _appendFittingGlyphs(
             if (drawing == null || drawing.drawingOrigin.layoutType === PositionedObjectLayoutType.INLINE) {
                 continue;
             }
-            if (ctx.floatObjectsCache.get(drawing.drawingId)?.page !== lastPage) {
+            const cached = ctx.floatObjectsCache.get(drawing.drawingId);
+            const cachedTrack = cached?.columnTrack ?? (cached ? getFloatColumnTrack(cached.page) : undefined);
+            if (cached?.page !== lastPage || cachedTrack == null || compareFloatColumnTracks(cachedTrack, currentColumnTrack) !== 0) {
                 lastPage.skeDrawings.delete(drawing.drawingId);
             }
         }
-        _pageOperator(
+        setColumnFullState(currentColumn, true);
+        _columnOperator(
             ctx,
             [...lineGlyphs, ...glyphGroup],
             pages,
@@ -2140,23 +2153,33 @@ function _getOrCreateLineColumn(
     return columnInfo;
 }
 
-function _hasPageContentForFloatBreak(
+function _hasColumnContentForFloatBreak(
     page: IDocumentSkeletonPage,
+    column: IDocumentSkeletonColumn,
     excludedLine?: IDocumentSkeletonLine
 ): boolean {
-    return page.skeTables.size > 0
-        || page.sections.some((section) =>
-            section.columns.some((column) =>
-                excludedLine == null
-                    ? column.lines.length > 0
-                    : column.lines.some((line) => line !== excludedLine)
-            )
-        );
+    const hasOtherLine = excludedLine == null
+        ? column.lines.length > 0
+        : column.lines.some((line) => line !== excludedLine);
+    if (hasOtherLine) {
+        return true;
+    }
+    if (page.skeTables.size === 0) {
+        return false;
+    }
+    const columnRight = column.left + column.width;
+    for (const table of page.skeTables.values()) {
+        if (table.left < columnRight && table.left + table.width > column.left) {
+            return true;
+        }
+    }
+    return false;
 }
 
 function _hasNotAllowedFloatInGlyphs(
     ctx: ILayoutContext,
     page: IDocumentSkeletonPage,
+    columnTrack: IFloatColumnTrack,
     glyphGroup: IDocumentSkeletonGlyph[],
     paragraphConfig: IParagraphConfig
 ): boolean {
@@ -2176,7 +2199,7 @@ function _hasNotAllowedFloatInGlyphs(
         if (layoutType === PositionedObjectLayoutType.INLINE || layoutType === PositionedObjectLayoutType.WRAP_NONE) {
             continue;
         }
-        if (isFloatNotAllowedOnPage(ctx, page.segmentId, page.pageNumber, drawing.drawingId)) {
+        if (isFloatNotAllowedInColumn(ctx, page.segmentId, columnTrack, drawing.drawingId)) {
             return true;
         }
     }
@@ -2186,6 +2209,7 @@ function _hasNotAllowedFloatInGlyphs(
 function _hasNotAllowedFloatTableForLine(
     ctx: ILayoutContext,
     page: IDocumentSkeletonPage,
+    columnTrack: IFloatColumnTrack,
     paragraphConfig: IParagraphConfig
 ): boolean {
     const tables = paragraphConfig.skeTablesInParagraph;
@@ -2196,12 +2220,13 @@ function _hasNotAllowedFloatTableForLine(
     if (pendingTable == null || pendingTable.table.tableSource.textWrap !== TableTextWrapType.WRAP) {
         return false;
     }
-    return isFloatNotAllowedOnPage(ctx, page.segmentId, page.pageNumber, pendingTable.tableId);
+    return isFloatNotAllowedInColumn(ctx, page.segmentId, columnTrack, pendingTable.tableId);
 }
 
-function _isSamePageFloatAtRelayoutLimit(
+function _isSameColumnFloatAtRelayoutLimit(
     cached: ReturnType<ILayoutContext['floatObjectsCache']['get']>,
     page: IDocumentSkeletonPage,
+    columnTrack: IFloatColumnTrack,
     floatObject: Pick<IFloatObject, 'id' | 'type'>
 ): boolean {
     if (
@@ -2210,6 +2235,10 @@ function _isSamePageFloatAtRelayoutLimit(
         || cached.detached === true
         || cached.count < FLOAT_OBJECT_RELAYOUT_LIMIT
     ) {
+        return false;
+    }
+    const cachedTrack = cached.columnTrack ?? getFloatColumnTrack(cached.page);
+    if (compareFloatColumnTracks(cachedTrack, columnTrack) !== 0) {
         return false;
     }
     if (floatObject.type === FloatObjectType.TABLE) {
@@ -2402,16 +2431,18 @@ function _lineOperator(
     }
 
     // PTLS7 FsFObstacleAllowedCore (*pfmtrkstop = 0xa): when an earlier pass proved a
-    // float cannot coexist with its own anchor on this page, move the anchor line and
-    // float together to the next page unless this page is still empty (fFirstOnPage).
+    // float cannot coexist with its own anchor in this column track, move the anchor line
+    // and float together to the next column (or page) unless this column is still empty.
+    const columnTrack = getFloatColumnTrack(lastPage, column);
     if (
-        _hasPageContentForFloatBreak(lastPage)
+        _hasColumnContentForFloatBreak(lastPage, column)
         && (
-            _hasNotAllowedFloatInGlyphs(ctx, lastPage, glyphGroup, paragraphConfig)
-            || _hasNotAllowedFloatTableForLine(ctx, lastPage, paragraphConfig)
+            _hasNotAllowedFloatInGlyphs(ctx, lastPage, columnTrack, glyphGroup, paragraphConfig)
+            || _hasNotAllowedFloatTableForLine(ctx, lastPage, columnTrack, paragraphConfig)
         )
     ) {
-        _pageOperator(ctx, glyphGroup, pages, sectionBreakConfig, paragraphConfig, isParagraphFirstShapedText, breakPointType, defaultSpanMetrics);
+        setColumnFullState(column, true);
+        _columnOperator(ctx, glyphGroup, pages, sectionBreakConfig, paragraphConfig, isParagraphFirstShapedText, breakPointType, defaultSpanMetrics);
         return;
     }
 
@@ -2815,24 +2846,30 @@ function __updateAndPositionDrawings(
         });
 
     const page = column.parent?.parent;
-    const retainedSamePageIds = new Set<string>();
-    if (!skipRelayoutCheck && page != null) {
+    const columnTrack = page != null ? getFloatColumnTrack(page, column) : undefined;
+    const retainedSameColumnIds = new Set<string>();
+    if (!skipRelayoutCheck && page != null && columnTrack != null) {
         for (const floatObject of floatObjects) {
             const cached = ctx.floatObjectsCache.get(floatObject.id);
-            if (_isSamePageFloatAtRelayoutLimit(cached, page, floatObject)) {
-                retainedSamePageIds.add(floatObject.id);
+            if (_isSameColumnFloatAtRelayoutLimit(cached, page, columnTrack, floatObject)) {
+                retainedSameColumnIds.add(floatObject.id);
             }
         }
     }
 
-    if (!skipRelayoutCheck) {
-        _reLayoutCheck(ctx, floatObjects, column, paragraphIndex);
-    }
+    const abandonedFloatIds = !skipRelayoutCheck
+        ? _reLayoutCheck(ctx, floatObjects, column, paragraphIndex)
+        : undefined;
 
-    // Keep committed same-page drawing geometry when relayout limit stops further
-    // repositioning on that same page so wrapped lines and drawing bounds stay aligned.
-    if (retainedSamePageIds.size > 0) {
-        for (const drawingId of retainedSamePageIds) {
+    // Keep committed same-column drawing geometry when relayout limit stops further
+    // repositioning in that same column, and do not re-publish floats just revoked by NotReached.
+    if (retainedSameColumnIds.size > 0) {
+        for (const drawingId of retainedSameColumnIds) {
+            drawings.delete(drawingId);
+        }
+    }
+    if (abandonedFloatIds != null && abandonedFloatIds.size > 0) {
+        for (const drawingId of abandonedFloatIds) {
             drawings.delete(drawingId);
         }
     }
@@ -3416,8 +3453,10 @@ function _isZeroHeightAnchorOnlyLine(line: IDocumentSkeletonLine): boolean {
     return !__hasFlowGlyph(__getGlyphGroupByLine(line));
 }
 
-function _findRollbackParagraphOnAbandonedFloatPage(
+function _findRollbackParagraphOnAbandonedFloatColumn(
     oldPage: IDocumentSkeletonPage,
+    oldTrack: IFloatColumnTrack,
+    currentPage: IDocumentSkeletonPage,
     cachedFloat: IFloatObject,
     anchorParagraphIndex: number
 ): number {
@@ -3425,12 +3464,16 @@ function _findRollbackParagraphOnAbandonedFloatPage(
     let passedFloatColumn = false;
     let lastParagraphOnOldPage: number | undefined;
 
-    for (const section of oldPage.sections) {
+    for (let sectionIndex = 0; sectionIndex < oldPage.sections.length; sectionIndex++) {
+        const section = oldPage.sections[sectionIndex];
         const sectionTop = section.top ?? 0;
-        for (const column of section.columns) {
+        for (let columnIndex = 0; columnIndex < section.columns.length; columnIndex++) {
+            const column = section.columns[columnIndex];
             const columnRight = column.left + column.width;
             const overlapsColumnHorizontally = bounds.left <= columnRight && bounds.right >= column.left;
-            if (overlapsColumnHorizontally) {
+            const isAbandonedOrLaterColumn = sectionIndex > oldTrack.sectionIndex
+                || (sectionIndex === oldTrack.sectionIndex && columnIndex >= oldTrack.columnIndex);
+            if (overlapsColumnHorizontally || isAbandonedOrLaterColumn) {
                 passedFloatColumn = true;
             }
             for (const line of column.lines) {
@@ -3438,7 +3481,7 @@ function _findRollbackParagraphOnAbandonedFloatPage(
                 const lineTop = sectionTop + line.top;
                 const lineBottom = lineTop + line.lineHeight;
                 if (
-                    (overlapsColumnHorizontally && lineBottom >= bounds.top)
+                    (overlapsColumnHorizontally && lineBottom > bounds.top)
                     || (passedFloatColumn && !overlapsColumnHorizontally)
                 ) {
                     return Math.min(anchorParagraphIndex, line.paragraphIndex);
@@ -3447,7 +3490,7 @@ function _findRollbackParagraphOnAbandonedFloatPage(
         }
     }
 
-    if (lastParagraphOnOldPage != null) {
+    if (oldPage !== currentPage && lastParagraphOnOldPage != null) {
         return Math.min(anchorParagraphIndex, lastParagraphOnOldPage);
     }
 
@@ -3459,7 +3502,7 @@ function _reLayoutCheck(
     floatObjects: IFloatObject[],
     column: IDocumentSkeletonColumn,
     paragraphIndex: number
-) {
+): Set<string> | undefined {
     const page = column.parent?.parent;
     const flowAffectingFloatObjects = floatObjects.filter((floatObject) =>
         floatObject.behindDoc !== BooleanNumber.TRUE ||
@@ -3470,21 +3513,24 @@ function _reLayoutCheck(
     );
 
     if (flowAffectingFloatObjects.length === 0 || page == null) {
-        return;
+        return undefined;
     }
 
+    const currentTrack = getFloatColumnTrack(page, column);
     let needBreakLineIterator = false;
-    let abandonedEarlierPage = false;
+    const abandonedFloatIds = new Set<string>();
 
-    // Handle situations where an image anchor is squeezed to a later page (PTLS7 NotReached)
-    // or returns to an earlier page after preceding content shrinks.
+    // Handle situations where a float's anchor is squeezed to a later column/page (PTLS7 NotReached)
+    // or returns to an earlier column/page after preceding content shrinks.
     for (const floatObject of flowAffectingFloatObjects) {
         const floatObjectCache = ctx.floatObjectsCache.get(floatObject.id);
         if (floatObjectCache == null || floatObjectCache.page.segmentId !== page.segmentId) {
             continue;
         }
-        if (floatObjectCache.page.pageNumber !== page.pageNumber) {
-            const oldPage = floatObjectCache.page;
+        const oldPage = floatObjectCache.page;
+        const oldTrack = floatObjectCache.columnTrack ?? getFloatColumnTrack(oldPage);
+        const trackDelta = compareFloatColumnTracks(currentTrack, oldTrack);
+        if (trackDelta !== 0) {
             oldPage.skeDrawings.delete(floatObject.id);
             if (floatObject.type === FloatObjectType.TABLE && oldPage.skeTables != null) {
                 for (const tableId of oldPage.skeTables.keys()) {
@@ -3495,13 +3541,15 @@ function _reLayoutCheck(
             }
             ctx.floatObjectsCache.delete(floatObject.id);
 
-            if (page.pageNumber > oldPage.pageNumber && floatObjectCache.detached !== true) {
-                // Prepositioning this float on oldPage pushed its own anchor past oldPage.
-                // Revoke the obstacle from oldPage, disallow it on oldPage, and re-lay out
-                // oldPage cleanly so the anchor and float move together to the next page.
-                markFloatNotAllowedOnPage(ctx, page.segmentId, oldPage.pageNumber, floatObject.id);
-                const rollbackParagraph = _findRollbackParagraphOnAbandonedFloatPage(
+            if (trackDelta > 0 && floatObjectCache.detached !== true) {
+                // Prepositioning this float in oldTrack pushed its own anchor to a later column/page.
+                // Revoke the obstacle from oldPage, disallow it in oldTrack, and re-lay out from
+                // the earliest affected paragraph so the anchor and float move together.
+                markFloatNotAllowedInColumn(ctx, page.segmentId, oldTrack, floatObject.id);
+                const rollbackParagraph = _findRollbackParagraphOnAbandonedFloatColumn(
                     oldPage,
+                    oldTrack,
+                    page,
                     floatObjectCache.floatObject,
                     paragraphIndex
                 );
@@ -3510,14 +3558,14 @@ function _reLayoutCheck(
                     rollbackParagraph,
                     ctx.layoutStartPointer[oldPage.segmentId] ?? Number.POSITIVE_INFINITY
                 );
-                abandonedEarlierPage = true;
+                abandonedFloatIds.add(floatObject.id);
             }
         }
     }
 
-    // Do not cache collisions against the stale continuation page that is about to roll back.
-    if (abandonedEarlierPage) {
-        return;
+    // Do not cache collisions against the stale continuation column/page that is about to roll back.
+    if (abandonedFloatIds.size > 0) {
+        return abandonedFloatIds;
     }
 
     lineIterator([page], (line) => {
@@ -3532,7 +3580,7 @@ function _reLayoutCheck(
         const top = (lineColumn.parent?.top ?? 0) + line.top;
 
         for (const floatObject of flowAffectingFloatObjects.values()) {
-            if (isFloatNotAllowedOnPage(ctx, page.segmentId, page.pageNumber, floatObject.id)) {
+            if (isFloatNotAllowedInColumn(ctx, page.segmentId, currentTrack, floatObject.id)) {
                 continue;
             }
             let targetObject = floatObject;
@@ -3574,6 +3622,7 @@ function _reLayoutCheck(
                         count: 0,
                         floatObject,
                         page,
+                        columnTrack: currentTrack,
                     };
 
                     ctx.floatObjectsCache.set(floatObject.id, drawingCache);
@@ -3582,10 +3631,13 @@ function _reLayoutCheck(
                 drawingCache.count += 1;
                 drawingCache.floatObject = floatObject;
                 drawingCache.page = page;
+                drawingCache.columnTrack = currentTrack;
                 drawingCache.detached = false;
             }
         }
     });
+
+    return undefined;
 }
 
 // Detect the relative positioning of the image, whether the position needs to be repositioned.

@@ -2151,6 +2151,12 @@ export interface IHeaderFooterFieldPageNumber {
     pageNumberFormat?: string;
 }
 
+export interface IFloatColumnTrack {
+    readonly pageNumber: number;
+    readonly sectionIndex: number;
+    readonly columnIndex: number;
+}
+
 export interface ILayoutContext {
     /** Physical margins for floating drawings in the current header or footer story. */
     storyPageVerticalGeometry?: IStoryPageVerticalGeometry;
@@ -2205,12 +2211,13 @@ export interface ILayoutContext {
     floatObjectsCache: Map<string, {
         count: number;
         page: IDocumentSkeletonPage;
+        columnTrack?: IFloatColumnTrack;
         floatObject: IFloatObject;
         skeDrawing?: IDocumentSkeletonDrawing;
         detached?: boolean;
     }>;
-    // Floats whose prepositioned obstacle on a page pushed their own anchor off that page
-    // (PTLS7 NotReached -> FirstNotAllowedObstacle): keyed by `${segmentId}\0${pageNumber}`.
+    // Floats whose prepositioned obstacle in a column track pushed their own anchor into a later
+    // column/page (PTLS7 NotReached -> FirstNotAllowedObstacle): keyed by `${segmentId}\0${page}\0${sec}\0${col}`.
     notAllowedFloatObstacles?: Map<string, Set<string>>;
     paragraphConfigCache: Map<string, Map<number, IParagraphConfig>>;
     paragraphConfigCheckpoint?: Map<string, Map<number, IParagraphConfig | undefined>>;
@@ -2473,18 +2480,56 @@ export function resetContext(ctx: ILayoutContext) {
     ctx.skeleton.drawingAnchor?.clear();
 }
 
-function getNotAllowedFloatPageKey(segmentId: string, pageNumber: number): string {
-    return `${segmentId}\0${pageNumber}`;
+function getNotAllowedFloatColumnKey(
+    segmentId: string,
+    track: IFloatColumnTrack
+): string {
+    return `${segmentId}\0${track.pageNumber}\0${track.sectionIndex}\0${track.columnIndex}`;
 }
 
-export function markFloatNotAllowedOnPage(
+export function getFloatColumnTrack(
+    page: IDocumentSkeletonPage,
+    column?: IDocumentSkeletonColumn
+): IFloatColumnTrack {
+    if (column != null) {
+        const section = column.parent;
+        if (section != null) {
+            const sectionIndex = page.sections.indexOf(section);
+            if (sectionIndex >= 0) {
+                const columnIndex = section.columns.indexOf(column);
+                if (columnIndex >= 0) {
+                    return { pageNumber: page.pageNumber, sectionIndex, columnIndex };
+                }
+            }
+        }
+        for (let sectionIndex = 0; sectionIndex < page.sections.length; sectionIndex++) {
+            const columnIndex = page.sections[sectionIndex].columns.indexOf(column);
+            if (columnIndex >= 0) {
+                return { pageNumber: page.pageNumber, sectionIndex, columnIndex };
+            }
+        }
+    }
+    return { pageNumber: page.pageNumber, sectionIndex: 0, columnIndex: 0 };
+}
+
+export function compareFloatColumnTracks(a: IFloatColumnTrack, b: IFloatColumnTrack): number {
+    if (a.pageNumber !== b.pageNumber) {
+        return a.pageNumber - b.pageNumber;
+    }
+    if (a.sectionIndex !== b.sectionIndex) {
+        return a.sectionIndex - b.sectionIndex;
+    }
+    return a.columnIndex - b.columnIndex;
+}
+
+export function markFloatNotAllowedInColumn(
     ctx: Pick<ILayoutContext, 'notAllowedFloatObstacles'>,
     segmentId: string,
-    pageNumber: number,
+    track: IFloatColumnTrack,
     floatId: string
 ): void {
     ctx.notAllowedFloatObstacles ??= new Map();
-    const key = getNotAllowedFloatPageKey(segmentId, pageNumber);
+    const key = getNotAllowedFloatColumnKey(segmentId, track);
     let blocked = ctx.notAllowedFloatObstacles.get(key);
     if (blocked == null) {
         blocked = new Set();
@@ -2493,13 +2538,13 @@ export function markFloatNotAllowedOnPage(
     blocked.add(floatId);
 }
 
-export function isFloatNotAllowedOnPage(
+export function isFloatNotAllowedInColumn(
     ctx: Pick<ILayoutContext, 'notAllowedFloatObstacles'>,
     segmentId: string,
-    pageNumber: number,
+    track: IFloatColumnTrack,
     floatId: string
 ): boolean {
-    const blocked = ctx.notAllowedFloatObstacles?.get(getNotAllowedFloatPageKey(segmentId, pageNumber));
+    const blocked = ctx.notAllowedFloatObstacles?.get(getNotAllowedFloatColumnKey(segmentId, track));
     return blocked?.has(floatId) === true;
 }
 
