@@ -45,6 +45,9 @@ import {
     getGlyphGroupWidth,
     getLastLine,
     getPositionVertical,
+    isDirtyAnchorExhausted,
+    markDirtyAnchorExhausted,
+    MAX_DIRTY_LAYOUT_RETRIES,
     resetContext,
     restoreDetachedFloatDrawings,
     updateBlockIndex,
@@ -543,21 +546,32 @@ function _createSkeletonHeaderFooter(
         layoutAnchor
     ).pages[0];
 
-    if (ctx.isDirty && count < 10) {
-        count++;
-        resetContext(ctx);
+    if (ctx.isDirty && ctx.layoutStartPointer[segmentId] != null) {
+        const anchor = ctx.layoutStartPointer[segmentId] as number;
+        let nextCount = count;
+        let shouldRetry = false;
+        if (count < MAX_DIRTY_LAYOUT_RETRIES) {
+            nextCount = count + 1;
+            shouldRetry = true;
+        } else if (!isDirtyAnchorExhausted(ctx, segmentId, anchor)) {
+            markDirtyAnchorExhausted(ctx, segmentId, anchor);
+            shouldRetry = true;
+        }
+        if (shouldRetry) {
+            resetContext(ctx);
 
-        return _createSkeletonHeaderFooter(
-            ctx,
-            headerOrFooterViewModel,
-            sectionBreakConfig,
-            skeletonResourceReference,
-            segmentId,
-            isHeader,
-            areaPage,
-            count,
-            storyOriginTopOverride
-        );
+            return _createSkeletonHeaderFooter(
+                ctx,
+                headerOrFooterViewModel,
+                sectionBreakConfig,
+                skeletonResourceReference,
+                segmentId,
+                isHeader,
+                areaPage,
+                nextCount,
+                storyOriginTopOverride
+            );
+        }
     }
 
     if (traditional) {
@@ -991,7 +1005,7 @@ export function createSkeletonCellPages(
     let currentPage = areaPage;
     let pages: IDocumentSkeletonPage[] = [];
 
-    for (let count = 0; count <= 10; count++) {
+    for (let count = 0; ; count++) {
         const layoutAnchor = ctx.layoutStartPointer[segmentId];
         ctx.layoutStartPointer[segmentId] = null;
 
@@ -1005,8 +1019,15 @@ export function createSkeletonCellPages(
         );
         pages = [...retainedPages, ...result.pages];
 
-        if (!ctx.isDirty || ctx.layoutStartPointer[segmentId] == null || count === 10) {
+        const dirtyAnchor = ctx.layoutStartPointer[segmentId];
+        if (!ctx.isDirty || dirtyAnchor == null) {
             break;
+        }
+        if (count >= MAX_DIRTY_LAYOUT_RETRIES) {
+            if (isDirtyAnchorExhausted(ctx, segmentId, dirtyAnchor)) {
+                break;
+            }
+            markDirtyAnchorExhausted(ctx, segmentId, dirtyAnchor);
         }
 
         const retryPage = pages[pages.length - 1];

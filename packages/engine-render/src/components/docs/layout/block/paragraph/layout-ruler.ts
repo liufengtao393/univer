@@ -109,6 +109,7 @@ import {
     getPositionVertical,
     isBlankColumn,
     isColumnFull,
+    isDirtyAnchorExhausted,
     isFloatNotAllowedInColumn,
     lineIterator,
     markFloatNotAllowedInColumn,
@@ -1051,31 +1052,140 @@ function _appendFittingGlyphs(
         return;
     }
 
-    if (currentLine?.parent) {
-        const anchorDrawings = __getZeroWidthNonFlowFloatingAnchorDrawings(glyphGroup, paragraphConfig.paragraphNonInlineSkeDrawings);
-        if (anchorDrawings.length > 0) {
-            const paragraphAnchorLeft = __getParagraphAnchorLeft(sectionBreakConfig, paragraphConfig, paragraphConfig.paragraphStyle?.indentStart, currentLine.parent.parent?.parent?.type);
-            const drawings = __getDrawingPosition(
-                ctx,
-                currentLine.top,
-                currentLine.lineHeight,
-                currentLine.parent,
-                true,
-                paragraphConfig.pDrawingAnchor?.get(paragraphConfig.paragraphIndex)?.top,
-                anchorDrawings,
-                paragraphAnchorLeft,
-                false
-            );
-            __updateDrawingPosition(currentLine.parent, drawings);
-            addGlyphToDivide(divide, glyphGroup, preOffsetLeft);
-            updateDivideInfo(divide, { breakType: breakPointType });
-            glyphGroup.length = 0;
-            return;
-        }
+    if (currentLine?.parent && lineGlyphs.length > 0) {
+        _positionAppendedLineDrawings(ctx, currentLine, glyphGroup, sectionBreakConfig, paragraphConfig);
     }
 
     addGlyphToDivide(divide, glyphGroup, preOffsetLeft);
     updateDivideInfo(divide, { breakType: breakPointType });
+}
+
+function _positionAppendedLineDrawings(
+    ctx: ILayoutContext,
+    currentLine: IDocumentSkeletonLine,
+    glyphGroup: IDocumentSkeletonGlyph[],
+    sectionBreakConfig: ISectionBreakConfig,
+    paragraphConfig: IParagraphConfig
+): void {
+    const column = currentLine.parent;
+    const drawingsById = paragraphConfig.paragraphNonInlineSkeDrawings;
+    if (column == null || drawingsById == null || drawingsById.size === 0) {
+        return;
+    }
+
+    const nonFlowDrawings: IDocumentSkeletonDrawing[] = [];
+    const relativeLineDrawings: IDocumentSkeletonDrawing[] = [];
+    const topBottomDrawings: IDocumentSkeletonDrawing[] = [];
+    const otherFlowDrawings: IDocumentSkeletonDrawing[] = [];
+    const seenDrawingIds = new Set<string>();
+
+    for (const glyph of glyphGroup) {
+        if (glyph.streamType !== DataStreamTreeTokenType.CUSTOM_BLOCK || glyph.width !== 0 || glyph.drawingId == null) {
+            continue;
+        }
+        if (seenDrawingIds.has(glyph.drawingId)) {
+            continue;
+        }
+        seenDrawingIds.add(glyph.drawingId);
+        const drawing = drawingsById.get(glyph.drawingId);
+        const drawingOrigin = drawing?.drawingOrigin;
+        if (drawing == null || drawingOrigin == null || drawingOrigin.layoutType === PositionedObjectLayoutType.INLINE) {
+            continue;
+        }
+        if (drawingOrigin.layoutType === PositionedObjectLayoutType.WRAP_NONE) {
+            nonFlowDrawings.push(drawing);
+        } else if (drawingOrigin.docTransform.positionV.relativeFrom === ObjectRelativeFromV.LINE) {
+            relativeLineDrawings.push(drawing);
+        } else if (drawingOrigin.layoutType === PositionedObjectLayoutType.WRAP_TOP_AND_BOTTOM) {
+            topBottomDrawings.push(drawing);
+        } else {
+            otherFlowDrawings.push(drawing);
+        }
+    }
+
+    if (
+        nonFlowDrawings.length === 0
+        && relativeLineDrawings.length === 0
+        && topBottomDrawings.length === 0
+        && otherFlowDrawings.length === 0
+    ) {
+        return;
+    }
+
+    const paragraphAnchorLeft = __getParagraphAnchorLeft(
+        sectionBreakConfig,
+        paragraphConfig,
+        paragraphConfig.paragraphStyle?.indentStart,
+        column.parent?.parent?.type
+    );
+    const { pDrawingAnchor, paragraphIndex } = paragraphConfig;
+
+    if (nonFlowDrawings.length > 0) {
+        const drawings = __getDrawingPosition(
+            ctx,
+            currentLine.top,
+            currentLine.lineHeight,
+            column,
+            true,
+            pDrawingAnchor?.get(paragraphIndex)?.top,
+            nonFlowDrawings,
+            paragraphAnchorLeft,
+            false
+        );
+        __updateDrawingPosition(column, drawings);
+    }
+
+    if (relativeLineDrawings.length > 0) {
+        __updateAndPositionDrawings(
+            ctx,
+            currentLine.top,
+            currentLine.lineHeight,
+            column,
+            relativeLineDrawings,
+            paragraphIndex,
+            true,
+            undefined,
+            paragraphAnchorLeft,
+            false,
+            false
+        );
+    }
+
+    if (topBottomDrawings.length > 0) {
+        const isTraditional = isTraditionalDocumentCompatibility(paragraphConfig.documentCompatibilityPolicy);
+        const paragraphAnchorTop = (isTraditional
+            ? paragraphConfig.traditionalParagraphColumnAnchorTops?.get(column)
+            : undefined) ?? pDrawingAnchor?.get(paragraphIndex)?.top ?? currentLine.top;
+        __updateAndPositionDrawings(
+            ctx,
+            currentLine.top,
+            currentLine.lineHeight,
+            column,
+            topBottomDrawings,
+            paragraphIndex,
+            true,
+            paragraphAnchorTop,
+            paragraphAnchorLeft,
+            false,
+            true
+        );
+    }
+
+    if (otherFlowDrawings.length > 0) {
+        __updateAndPositionDrawings(
+            ctx,
+            currentLine.top,
+            currentLine.lineHeight,
+            column,
+            otherFlowDrawings,
+            paragraphIndex,
+            true,
+            pDrawingAnchor?.get(paragraphIndex)?.top,
+            paragraphAnchorLeft,
+            false,
+            false
+        );
+    }
 }
 
 function _getExpandedLineMetrics(
@@ -2095,6 +2205,13 @@ function _positionLineDrawings(
 
     let deferredInlineGroupAnchorDrawings: IDocumentSkeletonDrawing[] = [];
     let deferredTopBottomAnchorDrawings: IDocumentSkeletonDrawing[] = [];
+    let ownedTargetDrawings: IDocumentSkeletonDrawing[] = [];
+    let inheritedTargetDrawings: IDocumentSkeletonDrawing[] = [];
+    const previousTargetSkeDrawings = new Map<string, {
+        wasOnPage: boolean;
+        drawing: IDocumentSkeletonDrawing;
+        snapshot: IDocumentSkeletonDrawing;
+    }>();
 
     if (paragraphNonInlineSkeDrawings != null && paragraphNonInlineSkeDrawings.size > 0) {
         let targetDrawings = [...paragraphNonInlineSkeDrawings.values()]
@@ -2115,10 +2232,54 @@ function _positionLineDrawings(
             drawing.drawingOrigin.layoutType !== PositionedObjectLayoutType.WRAP_TOP_AND_BOTTOM
         );
 
-        __updateAndPositionDrawings(ctx, lineTop, lineHeight, column, targetDrawings, paragraphConfig.paragraphIndex, isParagraphFirstShapedText, pDrawingAnchor?.get(paragraphIndex)?.top, paragraphAnchorLeft, false, deferredTopBottomAnchorDrawings.length > 0);
+        for (const drawing of targetDrawings) {
+            const existingOnPage = lastPage.skeDrawings.get(drawing.drawingId);
+            const target = existingOnPage ?? drawing;
+            previousTargetSkeDrawings.set(drawing.drawingId, {
+                wasOnPage: existingOnPage != null,
+                drawing: target,
+                snapshot: { ...target },
+            });
+        }
+
+        ownedTargetDrawings = targetDrawings.filter((drawing) => glyphGroupCustomBlockIds.has(drawing.drawingId));
+        inheritedTargetDrawings = targetDrawings.filter((drawing) => !glyphGroupCustomBlockIds.has(drawing.drawingId));
+
+        // Provisionally position non-top-bottom floats so line-top calculation can see them,
+        // without running _reLayoutCheck or mutating floatObjectsCache until the line commits to this column.
+        if (ownedTargetDrawings.length > 0) {
+            __updateAndPositionDrawings(ctx, lineTop, lineHeight, column, ownedTargetDrawings, paragraphConfig.paragraphIndex, true, pDrawingAnchor?.get(paragraphIndex)?.top, paragraphAnchorLeft, true, false);
+        }
+        if (inheritedTargetDrawings.length > 0) {
+            __updateAndPositionDrawings(ctx, lineTop, lineHeight, column, inheritedTargetDrawings, paragraphConfig.paragraphIndex, isParagraphFirstShapedText, pDrawingAnchor?.get(paragraphIndex)?.top, paragraphAnchorLeft, true, false);
+        }
     }
 
-    return { deferredInlineGroupAnchorDrawings, deferredTopBottomAnchorDrawings };
+    return {
+        deferredInlineGroupAnchorDrawings,
+        deferredTopBottomAnchorDrawings,
+        ownedTargetDrawings,
+        inheritedTargetDrawings,
+        previousTargetSkeDrawings,
+    };
+}
+
+function _restoreProvisionalTargetDrawings(
+    page: IDocumentSkeletonPage,
+    previousTargetSkeDrawings: Map<string, {
+        wasOnPage: boolean;
+        drawing: IDocumentSkeletonDrawing;
+        snapshot: IDocumentSkeletonDrawing;
+    }>
+): void {
+    for (const [drawingId, entry] of previousTargetSkeDrawings) {
+        Object.assign(entry.drawing, entry.snapshot);
+        if (entry.wasOnPage) {
+            page.skeDrawings.set(drawingId, entry.drawing);
+        } else {
+            page.skeDrawings.delete(drawingId);
+        }
+    }
 }
 
 function _getOrCreateLineColumn(
@@ -2503,7 +2664,13 @@ function _lineOperator(
 
     let needOpenNewPageByTableLayout = false;
 
-    const { deferredInlineGroupAnchorDrawings, deferredTopBottomAnchorDrawings } = _positionLineDrawings(
+    const {
+        deferredInlineGroupAnchorDrawings,
+        deferredTopBottomAnchorDrawings,
+        ownedTargetDrawings,
+        inheritedTargetDrawings,
+        previousTargetSkeDrawings,
+    } = _positionLineDrawings(
         ctx,
         glyphGroup,
         column,
@@ -2586,6 +2753,7 @@ function _lineOperator(
         _checkWrapTableRelayout(ctx, pendingTableInLine.table, column, paragraphIndex, pendingTableInLine.tableId);
     }
     if (moveLineToNextColumn || needOpenNewPageByTableLayout) {
+        _restoreProvisionalTargetDrawings(lastPage, previousTargetSkeDrawings);
         // Cell after-spacing contributes to the fragment's height when it fits.
         // Never let a trial next paragraph inflate the fragment beyond its capacity.
         const keepCellAfterSpacing = lastPage.type === DocumentSkeletonPageType.CELL && preLine != null &&
@@ -2633,6 +2801,17 @@ function _lineOperator(
         );
 
         return;
+    }
+
+    // Commit provisionally positioned non-top-bottom drawings now that the line stays in this column.
+    if (previousTargetSkeDrawings.size > 0) {
+        _restoreProvisionalTargetDrawings(lastPage, previousTargetSkeDrawings);
+        if (ownedTargetDrawings.length > 0) {
+            __updateAndPositionDrawings(ctx, lineTop, lineHeight, column, ownedTargetDrawings, paragraphConfig.paragraphIndex, true, pDrawingAnchor?.get(paragraphIndex)?.top, paragraphAnchorLeft, false, false);
+        }
+        if (inheritedTargetDrawings.length > 0) {
+            __updateAndPositionDrawings(ctx, lineTop, lineHeight, column, inheritedTargetDrawings, paragraphConfig.paragraphIndex, isParagraphFirstShapedText, pDrawingAnchor?.get(paragraphIndex)?.top, paragraphAnchorLeft, false, false);
+        }
     }
 
     // Line does not exceed column height, or line exceeds column height but there is no other content in the column, or line exceeds page height but there is no other content on the page;
@@ -2753,7 +2932,7 @@ function _lineOperator(
             ? paragraphConfig.traditionalParagraphColumnAnchorTops?.get(column)
             : undefined;
         const paragraphAnchorTop = sameColumnAnchorTop ?? blockAnchorTop;
-        __updateAndPositionDrawings(ctx, newLineTop, lineHeight, column, deferredTopBottomAnchorDrawings, paragraphConfig.paragraphIndex, isParagraphFirstShapedText, paragraphAnchorTop, paragraphAnchorLeft, false, true);
+        __updateAndPositionDrawings(ctx, newLineTop, lineHeight, column, deferredTopBottomAnchorDrawings, paragraphConfig.paragraphIndex, true, paragraphAnchorTop, paragraphAnchorLeft, false, true);
         if (!isTraditional) {
             __updateTopBottomCustomBlockFlowBottom(paragraphConfig, deferredTopBottomAnchorDrawings, section.top);
         }
@@ -3553,12 +3732,14 @@ function _reLayoutCheck(
                     floatObjectCache.floatObject,
                     paragraphIndex
                 );
-                ctx.isDirty = true;
-                ctx.layoutStartPointer[oldPage.segmentId] = Math.min(
-                    rollbackParagraph,
-                    ctx.layoutStartPointer[oldPage.segmentId] ?? Number.POSITIVE_INFINITY
-                );
-                abandonedFloatIds.add(floatObject.id);
+                if (!isDirtyAnchorExhausted(ctx, oldPage.segmentId, rollbackParagraph)) {
+                    ctx.isDirty = true;
+                    ctx.layoutStartPointer[oldPage.segmentId] = Math.min(
+                        rollbackParagraph,
+                        ctx.layoutStartPointer[oldPage.segmentId] ?? Number.POSITIVE_INFINITY
+                    );
+                    abandonedFloatIds.add(floatObject.id);
+                }
             }
         }
     }
@@ -3610,6 +3791,9 @@ function _reLayoutCheck(
             const collision = collisionDetection(targetObject, lineHeight, top, columnLeft, columnWidth)
                 || (targetObject !== floatObject && collisionDetection(floatObject, lineHeight, top, columnLeft, columnWidth));
             if (collision) {
+                if (isDirtyAnchorExhausted(ctx, page.segmentId, line.paragraphIndex)) {
+                    continue;
+                }
                 // No need to loop next line.
                 needBreakLineIterator = true;
 
@@ -4228,7 +4412,7 @@ function __getDrawingPosition(
             positionH.relativeFrom === ObjectRelativeFromH.COLUMN &&
             blockAnchorLeft > 0
         ) {
-            const renderedColumnOrigin = isPageBreak ? 0 : (column.left || page.marginLeft);
+            const renderedColumnOrigin = isPageBreak ? column.left : (column.left || page.marginLeft);
             aLeft += blockAnchorLeft - renderedColumnOrigin;
             if (
                 normalizeTraditionalColumnAnchor &&

@@ -22,7 +22,7 @@ import type { DataStreamTreeNode } from '../../view-model/data-stream-tree-node'
 import type { DocumentViewModel } from '../../view-model/document-view-model';
 import type { ILayoutContext } from '../tools';
 import { createSkeletonPage, getNextSkeletonPageNumber } from '../model/page';
-import { FloatObjectType, markDetachedFloatObjects } from '../tools';
+import { FloatObjectType, isDirtyAnchorExhausted, markDetachedFloatObjects } from '../tools';
 import { dealWithBlockError } from './block-error';
 import { appendColumnGroupBlockLine, createColumnGroupSkeleton } from './column';
 import { dealWidthParagraph } from './paragraph/paragraph-layout';
@@ -128,7 +128,13 @@ export function dealWithSection(
         _pushPage(allCurrentSkeletonPages, skeletonPages);
 
         if (ctx.isDirty) {
-            break;
+            const dirtyAnchor = ctx.layoutStartPointer[curPage.segmentId];
+            if (dirtyAnchor != null && isDirtyAnchorExhausted(ctx, curPage.segmentId, dirtyAnchor)) {
+                ctx.isDirty = false;
+                ctx.layoutStartPointer[curPage.segmentId] = null;
+            } else {
+                break;
+            }
         }
     }
 

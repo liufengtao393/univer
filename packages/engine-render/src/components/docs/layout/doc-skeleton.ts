@@ -169,7 +169,10 @@ import {
     getLastSection,
     getNullSkeleton,
     getPageFromPath,
+    isDirtyAnchorExhausted,
     markDetachedFloatObjects,
+    markDirtyAnchorExhausted,
+    MAX_DIRTY_LAYOUT_RETRIES,
     prepareSectionBreakConfig,
     resetContext,
     setPageParent,
@@ -1472,6 +1475,7 @@ interface IIncrementalParagraphCheckpoint {
     isDirty: boolean;
     floatObjectsCache: ILayoutContext['floatObjectsCache'];
     notAllowedFloatObstacles?: ILayoutContext['notAllowedFloatObstacles'];
+    exhaustedDirtyAnchors?: ILayoutContext['exhaustedDirtyAnchors'];
     paragraphConfigChanges: NonNullable<ILayoutContext['paragraphConfigCheckpoint']>;
     sectionBreakConfigCache: ILayoutContext['sectionBreakConfigCache'];
     paragraphsOpenNewPage: ILayoutContext['paragraphsOpenNewPage'];
@@ -7682,6 +7686,9 @@ export class DocumentSkeleton extends Skeleton {
                 : new Map(
                     [...ctx.notAllowedFloatObstacles].map(([key, value]) => [key, new Set(value)])
                 ),
+            exhaustedDirtyAnchors: ctx.exhaustedDirtyAnchors == null
+                ? undefined
+                : new Set(ctx.exhaustedDirtyAnchors),
             // Only entries written by the provisional paragraph or its table
             // need restoring. Keep prior configs for pagination rewinds.
             paragraphConfigChanges: new Map(),
@@ -7728,6 +7735,9 @@ export class DocumentSkeleton extends Skeleton {
                 new Map([...checkpoint.notAllowedFloatObstacles].map(([key, value]) => [key, new Set(value)]))
             );
         }
+        ctx.exhaustedDirtyAnchors = checkpoint.exhaustedDirtyAnchors == null
+            ? undefined
+            : new Set(checkpoint.exhaustedDirtyAnchors);
         for (const [segmentId, changes] of checkpoint.paragraphConfigChanges) {
             const configs = ctx.paragraphConfigCache.get(segmentId);
             if (configs == null) continue;
@@ -7898,13 +7908,25 @@ export class DocumentSkeleton extends Skeleton {
         // incremental scheduler. A wrapped floating object can invalidate lines that
         // precede its anchor; completing that retry synchronously would reintroduce the
         // exact long main-thread task that incremental pagination is meant to remove.
-        if (layoutAnchor == null || (state.dirtyRetries.get(layoutAnchor) ?? 0) >= 10) {
+        if (layoutAnchor == null) {
             resetContext(ctx);
             this._finishIncrementalLayout(state);
             return;
         }
 
-        state.dirtyRetries.set(layoutAnchor, (state.dirtyRetries.get(layoutAnchor) ?? 0) + 1);
+        const nextRetry = (state.dirtyRetries.get(layoutAnchor) ?? 0) + 1;
+        if (nextRetry > MAX_DIRTY_LAYOUT_RETRIES) {
+            if (isDirtyAnchorExhausted(ctx, '', layoutAnchor)) {
+                resetContext(ctx);
+                this._finishIncrementalLayout(state);
+                return;
+            }
+            // Never finish on a rolled-back skeleton when retries are exhausted: mark the
+            // anchor exhausted and run one final converging pass so all following blocks lay out.
+            markDirtyAnchorExhausted(ctx, '', layoutAnchor);
+        } else {
+            state.dirtyRetries.set(layoutAnchor, nextRetry);
+        }
         resetContext(ctx);
         ctx.layoutStartPointer[''] = null;
 
@@ -8348,12 +8370,28 @@ export class DocumentSkeleton extends Skeleton {
         while (true) {
             this._createSkeletonPass(ctx);
             const anchor = ctx.layoutStartPointer[''];
-            if (!ctx.isDirty || anchor == null || (retries.get(anchor) ?? 0) >= 10) {
+            if (!ctx.isDirty || anchor == null) {
                 break;
             }
+            // A retry starting on a later page can invalidate a paragraph on an earlier page
+            // outside the slice passed to dealWithSection. Roll back the full skeleton so
+            // sync and incremental always resume from the exact rolled-back page.
+            removeDupPages(ctx);
+            const removedPages = rollbackSectionPages(anchor, ctx.skeleton.pages, getRetainedFloatTableIds(ctx, ''));
+            markDetachedFloatObjects(ctx, removedPages);
             // Bound retries at the same paragraph, not across independent reflows
             // throughout a long document. Iterate instead of growing the call stack.
-            retries.set(anchor, (retries.get(anchor) ?? 0) + 1);
+            const nextRetry = (retries.get(anchor) ?? 0) + 1;
+            if (nextRetry > MAX_DIRTY_LAYOUT_RETRIES) {
+                if (isDirtyAnchorExhausted(ctx, '', anchor)) {
+                    break;
+                }
+                // Never return a rolled-back skeleton when retries are exhausted: run one final
+                // converging pass from the rolled-back anchor so all remaining content lays out.
+                markDirtyAnchorExhausted(ctx, '', anchor);
+            } else {
+                retries.set(anchor, nextRetry);
+            }
             resetContext(ctx);
         }
         const { skeleton, viewModel } = ctx;

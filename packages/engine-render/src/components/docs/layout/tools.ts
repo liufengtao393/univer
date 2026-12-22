@@ -1566,12 +1566,14 @@ export function columnIterator(
     }
 }
 
+export const MAX_DIRTY_LAYOUT_RETRIES = 10;
+
 export function getPositionHorizon(
     positionH: IObjectPositionH,
     column: IDocumentSkeletonColumn,
     page: IDocumentSkeletonPage,
     objectWidth: number,
-    isPageBreak: boolean = false
+    _isPageBreak: boolean = false
 ) {
     const { relativeFrom, align, posOffset, percent } = positionH;
 
@@ -1628,7 +1630,7 @@ export function getPositionHorizon(
         let absoluteLeft = 0;
         const { marginLeft } = page;
         if (relativeFrom === ObjectRelativeFromH.COLUMN) {
-            absoluteLeft = (isPageBreak ? 0 : column?.left || 0) + posOffset;
+            absoluteLeft = (column?.left || 0) + posOffset;
         } else if (relativeFrom === ObjectRelativeFromH.LEFT_MARGIN) {
             // TODO
         } else if (relativeFrom === ObjectRelativeFromH.MARGIN) {
@@ -2219,6 +2221,9 @@ export interface ILayoutContext {
     // Floats whose prepositioned obstacle in a column track pushed their own anchor into a later
     // column/page (PTLS7 NotReached -> FirstNotAllowedObstacle): keyed by `${segmentId}\0${page}\0${sec}\0${col}`.
     notAllowedFloatObstacles?: Map<string, Set<string>>;
+    // Dirty-relayout anchors that exhausted the retry bound and must complete on a final converging pass
+    // without rolling back or dropping subsequent document content: keyed by `${segmentId}\0${anchor}`.
+    exhaustedDirtyAnchors?: Set<string>;
     paragraphConfigCache: Map<string, Map<number, IParagraphConfig>>;
     paragraphConfigCheckpoint?: Map<string, Map<number, IParagraphConfig | undefined>>;
     glyphStylePool?: ISectionBreakConfig['glyphStylePool'];
@@ -2546,6 +2551,27 @@ export function isFloatNotAllowedInColumn(
 ): boolean {
     const blocked = ctx.notAllowedFloatObstacles?.get(getNotAllowedFloatColumnKey(segmentId, track));
     return blocked?.has(floatId) === true;
+}
+
+function getExhaustedDirtyAnchorKey(segmentId: string, anchor: number): string {
+    return `${segmentId}\0${anchor}`;
+}
+
+export function markDirtyAnchorExhausted(
+    ctx: Pick<ILayoutContext, 'exhaustedDirtyAnchors'>,
+    segmentId: string,
+    anchor: number
+): void {
+    ctx.exhaustedDirtyAnchors ??= new Set();
+    ctx.exhaustedDirtyAnchors.add(getExhaustedDirtyAnchorKey(segmentId, anchor));
+}
+
+export function isDirtyAnchorExhausted(
+    ctx: Pick<ILayoutContext, 'exhaustedDirtyAnchors'>,
+    segmentId: string,
+    anchor: number
+): boolean {
+    return ctx.exhaustedDirtyAnchors?.has(getExhaustedDirtyAnchorKey(segmentId, anchor)) === true;
 }
 
 export function markDetachedFloatObjects(
