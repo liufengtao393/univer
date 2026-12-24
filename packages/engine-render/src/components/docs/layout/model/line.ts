@@ -909,7 +909,8 @@ function translateHeaderFooterDrawingPosition(
     if (isHeader) {
         aTop = prevATop + segmentPage.marginTop - page.marginTop;
     } else {
-        aTop = prevATop + segmentPage.marginTop + page.pageHeight - page.marginBottom - page.marginTop;
+        const footerOriginTop = page.pageHeight - (segmentPage.height ?? 0) - (segmentPage.marginBottom ?? 0);
+        aTop = prevATop + footerOriginTop - page.marginTop;
     }
 
     const deltaY = aTop - prevATop;
